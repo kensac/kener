@@ -58,6 +58,7 @@ import * as monitors from "./monitors/+server";
 import * as monitor from "./monitors/[monitor_tag]/+server";
 import * as monitorData from "./monitors/[monitor_tag]/data/+server";
 import * as monitorDataPoint from "./monitors/[monitor_tag]/data/[timestamp]/+server";
+import * as monitorAlertConfigs from "./monitors/[monitor_tag]/alert-configs/+server";
 import * as pages from "./pages/+server";
 import * as page from "./pages/[page_path]/+server";
 import * as siteKey from "./site/[config_key]/+server";
@@ -1006,6 +1007,11 @@ const writeTargets: Record<string, (f: Fixture) => Promise<WriteTarget>> = {
   "PATCH /api/v4/monitors/{monitor_tag}": async () => ({
     handler: monitor.PATCH,
     valid: {},
+    locals: await monitorLocals("api"),
+  }),
+  "PUT /api/v4/monitors/{monitor_tag}/alert-configs": async () => ({
+    handler: monitorAlertConfigs.PUT,
+    valid: { alert_config_ids: [] },
     locals: await monitorLocals("api"),
   }),
   "PATCH /api/v4/monitors/{monitor_tag}/data": async () => ({

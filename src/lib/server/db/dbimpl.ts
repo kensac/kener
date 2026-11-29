@@ -332,6 +332,8 @@ class DbImpl {
 
   // ============ Monitor Alert Config Monitors ============
   addMonitorsToAlertConfig!: MonitorAlertConfigRepository["addMonitorsToAlertConfig"];
+  getAlertConfigIdsForMonitor!: MonitorAlertConfigRepository["getAlertConfigIdsForMonitor"];
+  setAlertConfigIdsForMonitor!: MonitorAlertConfigRepository["setAlertConfigIdsForMonitor"];
   removeAllMonitorsFromAlertConfig!: MonitorAlertConfigRepository["removeAllMonitorsFromAlertConfig"];
   replaceAlertConfigMonitors!: MonitorAlertConfigRepository["replaceAlertConfigMonitors"];
   getAlertConfigMonitorTags!: MonitorAlertConfigRepository["getAlertConfigMonitorTags"];
@@ -775,6 +777,8 @@ class DbImpl {
 
     // Monitor Alert Config Monitors
     this.addMonitorsToAlertConfig = this.monitorAlertConfig.addMonitorsToAlertConfig.bind(this.monitorAlertConfig);
+    this.getAlertConfigIdsForMonitor = this.monitorAlertConfig.getAlertConfigIdsForMonitor.bind(this.monitorAlertConfig);
+    this.setAlertConfigIdsForMonitor = this.monitorAlertConfig.setAlertConfigIdsForMonitor.bind(this.monitorAlertConfig);
     this.removeAllMonitorsFromAlertConfig = this.monitorAlertConfig.removeAllMonitorsFromAlertConfig.bind(
       this.monitorAlertConfig,
     );
