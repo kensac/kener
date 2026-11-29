@@ -21,7 +21,8 @@ async function Startup(): Promise<void> {
 
   // Fills monitoring_data_bucket from the existing history. Runs after the
   // schedulers rather than in a migration, so a large install is not held at
-  // the boot screen while it walks the raw rows. Nothing reads the rollup yet.
+  // the boot screen while it walks the raw rows. The status page bars switch to
+  // the rollup once it reports done; until then they read the raw rows.
   runRollupBackfillWithRetry().catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     console.log(`Rollup backfill did not finish: ${message}`);
