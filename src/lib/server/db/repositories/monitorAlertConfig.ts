@@ -156,6 +156,63 @@ export class MonitorAlertConfigRepository extends BaseRepository {
   }
 
   /**
+   * Alert config ids this monitor belongs to, ascending.
+   */
+  async getAlertConfigIdsForMonitor(monitorTag: string): Promise<number[]> {
+    const rows = await this.knex("monitor_alerts_config_monitors")
+      .select("monitor_alerts_id")
+      .where({ monitor_tag: monitorTag })
+      .orderBy("monitor_alerts_id", "asc");
+    return rows.map((r: { monitor_alerts_id: number }) => Number(r.monitor_alerts_id));
+  }
+
+  /**
+   * Make this monitor a member of exactly `configIds`, touching only its own links: configs it
+   * leaves lose this monitor (and its per-monitor alert state), configs it joins gain it, and no
+   * config is created or deleted. Refuses, before writing anything, to leave a config with no
+   * monitors, since the alert config UI requires at least one. Returns what changed.
+   */
+  async setAlertConfigIdsForMonitor(
+    monitorTag: string,
+    configIds: number[],
+  ): Promise<{ added: number[]; removed: number[] }> {
+    return await this.knex.transaction(async (trx) => {
+      const current = (
+        await trx("monitor_alerts_config_monitors").select("monitor_alerts_id").where({ monitor_tag: monitorTag })
+      ).map((r: { monitor_alerts_id: number }) => Number(r.monitor_alerts_id));
+      const want = [...new Set(configIds)];
+      const added = want.filter((id) => !current.includes(id)).sort((a, b) => a - b);
+      const removed = current.filter((id) => !want.includes(id)).sort((a, b) => a - b);
+
+      for (const id of removed) {
+        const others = await trx("monitor_alerts_config_monitors")
+          .count("* as count")
+          .where({ monitor_alerts_id: id })
+          .whereNot({ monitor_tag: monitorTag })
+          .first<CountResult>();
+        if (Number(others?.count) === 0) {
+          throw new AlertConfigWouldBeEmptyError(id);
+        }
+      }
+      for (const id of removed) {
+        await trx("monitor_alerts_v2").where({ config_id: id, monitor_tag: monitorTag }).del();
+        await trx("monitor_alerts_config_monitors").where({ monitor_alerts_id: id, monitor_tag: monitorTag }).del();
+      }
+      if (added.length > 0) {
+        await trx("monitor_alerts_config_monitors").insert(
+          added.map((id) => ({
+            monitor_alerts_id: id,
+            monitor_tag: monitorTag,
+            created_at: trx.fn.now(),
+            updated_at: trx.fn.now(),
+          })),
+        );
+      }
+      return { added, removed };
+    });
+  }
+
+  /**
    * Delete all monitor alert configs for a specific monitor tag
    */
   async deleteMonitorAlertConfigsByMonitorTag(monitorTag: string): Promise<number> {
@@ -712,5 +769,13 @@ export class MonitorAlertConfigRepository extends BaseRepository {
     }
 
     return { alerts, total };
+  }
+}
+
+/** Thrown when removing a monitor would leave an alert config with no monitors. */
+export class AlertConfigWouldBeEmptyError extends Error {
+  constructor(public readonly configId: number) {
+    super(`Alert config ${configId} would be left with no monitors`);
+    this.name = "AlertConfigWouldBeEmptyError";
   }
 }
