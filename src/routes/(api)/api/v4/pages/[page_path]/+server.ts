@@ -220,13 +220,16 @@ export const PATCH: RequestHandler = async ({ locals, request }) => {
     await UpdatePage(page.id, updateData);
   }
 
-  // Handle monitors update - replace all monitors
+  // Handle monitors update - replace all monitors. A monitor that stays keeps its per-page
+  // settings; only the order and membership change.
   if (body.monitors !== undefined) {
+    const settingsByTag = new Map<string, string | null>();
     for (const current of await GetPageMonitors(page.id)) {
+      settingsByTag.set(current.monitor_tag, current.monitor_settings_json ?? null);
       await RemoveMonitorFromPage(page.id, current.monitor_tag);
     }
     for (let i = 0; i < body.monitors.length; i++) {
-      await AddMonitorToPage(page.id, body.monitors[i], null, i);
+      await AddMonitorToPage(page.id, body.monitors[i], settingsByTag.get(body.monitors[i]) ?? null, i);
     }
   }
 
