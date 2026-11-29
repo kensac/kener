@@ -52,6 +52,7 @@ class DbImpl {
   // ============ Monitoring Data ============
   insertMonitoringData!: MonitoringRepository["insertMonitoringData"];
   getMonitoringData!: MonitoringRepository["getMonitoringData"];
+  getLatencyByInterval!: MonitoringRepository["getLatencyByInterval"];
   getLatestMonitoringData!: MonitoringRepository["getLatestMonitoringData"];
   getLatestMonitoringDataN!: MonitoringRepository["getLatestMonitoringDataN"];
   getMonitoringDataPaginated!: MonitoringRepository["getMonitoringDataPaginated"];
@@ -77,6 +78,8 @@ class DbImpl {
   getStatusCountsByIntervalGroupedByMonitor!: MonitoringRepository["getStatusCountsByIntervalGroupedByMonitor"];
   getStatusCountsForLastN!: MonitoringRepository["getStatusCountsForLastN"];
   getLastKnownStatus!: MonitoringRepository["getLastKnownStatus"];
+  rebuildAllBucketsForTag!: MonitoringRepository["rebuildAllBucketsForTag"];
+  verifyBucketsForTag!: MonitoringRepository["verifyBucketsForTag"];
 
   // ============ Monitors ============
   getMonitorsByTags!: MonitorsRepository["getMonitorsByTags"];
@@ -329,6 +332,8 @@ class DbImpl {
 
   // ============ Monitor Alert Config Monitors ============
   addMonitorsToAlertConfig!: MonitorAlertConfigRepository["addMonitorsToAlertConfig"];
+  getAlertConfigIdsForMonitor!: MonitorAlertConfigRepository["getAlertConfigIdsForMonitor"];
+  setAlertConfigIdsForMonitor!: MonitorAlertConfigRepository["setAlertConfigIdsForMonitor"];
   removeAllMonitorsFromAlertConfig!: MonitorAlertConfigRepository["removeAllMonitorsFromAlertConfig"];
   replaceAlertConfigMonitors!: MonitorAlertConfigRepository["replaceAlertConfigMonitors"];
   getAlertConfigMonitorTags!: MonitorAlertConfigRepository["getAlertConfigMonitorTags"];
@@ -428,6 +433,7 @@ class DbImpl {
   private bindMonitoringMethods(): void {
     this.insertMonitoringData = this.monitoring.insertMonitoringData.bind(this.monitoring);
     this.getMonitoringData = this.monitoring.getMonitoringData.bind(this.monitoring);
+    this.getLatencyByInterval = this.monitoring.getLatencyByInterval.bind(this.monitoring);
     this.getLatestMonitoringData = this.monitoring.getLatestMonitoringData.bind(this.monitoring);
     this.getLatestMonitoringDataN = this.monitoring.getLatestMonitoringDataN.bind(this.monitoring);
     this.getMonitoringDataPaginated = this.monitoring.getMonitoringDataPaginated.bind(this.monitoring);
@@ -455,6 +461,8 @@ class DbImpl {
     );
     this.getStatusCountsForLastN = this.monitoring.getStatusCountsForLastN.bind(this.monitoring);
     this.getLastKnownStatus = this.monitoring.getLastKnownStatus.bind(this.monitoring);
+    this.rebuildAllBucketsForTag = this.monitoring.rebuildAllBucketsForTag.bind(this.monitoring);
+    this.verifyBucketsForTag = this.monitoring.verifyBucketsForTag.bind(this.monitoring);
   }
 
   private bindMonitorsMethods(): void {
@@ -769,6 +777,8 @@ class DbImpl {
 
     // Monitor Alert Config Monitors
     this.addMonitorsToAlertConfig = this.monitorAlertConfig.addMonitorsToAlertConfig.bind(this.monitorAlertConfig);
+    this.getAlertConfigIdsForMonitor = this.monitorAlertConfig.getAlertConfigIdsForMonitor.bind(this.monitorAlertConfig);
+    this.setAlertConfigIdsForMonitor = this.monitorAlertConfig.setAlertConfigIdsForMonitor.bind(this.monitorAlertConfig);
     this.removeAllMonitorsFromAlertConfig = this.monitorAlertConfig.removeAllMonitorsFromAlertConfig.bind(
       this.monitorAlertConfig,
     );

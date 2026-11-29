@@ -1,6 +1,15 @@
 import type { Knex as KnexType } from "knex";
 import { BaseRepository } from "./base.js";
 import GC from "../../../global-constants.js";
+import {
+  rebuildBuckets,
+  rebuildAllBucketsForTag,
+  deleteBucketsBefore,
+  verifyBucketsForTag,
+  windowFitsBuckets,
+  readIntervalCountsFromBuckets,
+  ROLLUP_BACKFILL_STATE_KEY,
+} from "./monitoringBuckets.js";
 import type { MonitoringStatus } from "../../../types/status.js";
 import { GetMinuteStartNowTimestampUTC } from "../../tool.js";
 import type {
@@ -39,20 +48,55 @@ const OVERLAY_TYPES = [GC.INCIDENT, GC.MAINTENANCE];
  * Repository for monitoring data operations
  */
 export class MonitoringRepository extends BaseRepository {
+  /** Set once the backfill reports done; it never goes back, so it is cached for the process. */
+  private rollupDone = false;
+  /** When the backfill state was last read while not done, to re-read it at most once a minute. */
+  private rollupCheckedAt = 0;
+
+  /**
+   * Whether an interval aggregation over [startTimestamp, +interval*n) can be
+   * served from monitoring_data_bucket instead of the raw rows: reads are not
+   * disabled (KENER_ROLLUP_READS=false), the window is bucket aligned, and the
+   * backfill has finished, so every monitor's history is in the rollup. Writes
+   * keep the rollup current in the same transaction, so nothing newer is missing.
+   */
+  protected async rollupReadable(startTimestamp: number, intervalInSeconds: number): Promise<boolean> {
+    if (process.env.KENER_ROLLUP_READS === "false") return false;
+    if (!windowFitsBuckets(startTimestamp, intervalInSeconds)) return false;
+    if (this.rollupDone) return true;
+    const now = Date.now();
+    if (now - this.rollupCheckedAt < 60_000) return false;
+    this.rollupCheckedAt = now;
+    try {
+      const row = await this.knex("site_data").where("key", ROLLUP_BACKFILL_STATE_KEY).first();
+      const state = row?.value ? (JSON.parse(row.value) as { done?: boolean }) : {};
+      this.rollupDone = state.done === true;
+    } catch {
+      this.rollupDone = false;
+    }
+    return this.rollupDone;
+  }
+
   async insertMonitoringData(data: MonitoringDataInsert): Promise<MonitoringData | null> {
     const { monitor_tag, timestamp, status, latency, type, error_message, raw_status } = data;
 
-    // Perform insert/update - works across PostgreSQL, MySQL, and SQLite
-    await this.knex("monitoring_data")
-      .insert({ monitor_tag, timestamp, status, latency, type, error_message, raw_status })
-      .onConflict(["monitor_tag", "timestamp"])
-      .merge({ status, latency, type, error_message, raw_status });
+    // The write and the rollup rebuild share one transaction so the two can not
+    // disagree if the process dies between them.
+    const record = await this.knex.transaction(async (trx: KnexType.Transaction) => {
+      // Perform insert/update - works across PostgreSQL, MySQL, and SQLite
+      await trx("monitoring_data")
+        .insert({ monitor_tag, timestamp, status, latency, type, error_message, raw_status })
+        .onConflict(["monitor_tag", "timestamp"])
+        .merge({ status, latency, type, error_message, raw_status });
 
-    // Query and return the inserted/updated record (works consistently across all databases)
-    const record = await this.knex("monitoring_data")
-      .where("monitor_tag", monitor_tag)
-      .where("timestamp", timestamp)
-      .first();
+      // This is an upsert, not an append: the row may already have existed with a
+      // different status. So rebuild the bucket from the raw rows rather than
+      // adding a delta, which would double count.
+      await rebuildBuckets(trx, monitor_tag, timestamp, timestamp);
+
+      // Query and return the inserted/updated record (works consistently across all databases)
+      return await trx("monitoring_data").where("monitor_tag", monitor_tag).where("timestamp", timestamp).first();
+    });
 
     return record as MonitoringData | null;
   }
@@ -63,6 +107,39 @@ export class MonitoringRepository extends BaseRepository {
       .where("timestamp", ">=", start)
       .where("timestamp", "<", end)
       .orderBy("timestamp", "asc");
+  }
+
+  /**
+   * Latency per fixed interval over [start, end), counting only positive latencies, for the
+   * latency chart. Aggregated in SQL so it reads the (monitor_tag, timestamp, status, latency)
+   * covering index alone, instead of fetching every raw row into the app: a 30 day chart is
+   * 43,200 rows, each a random table read when cold. Returns only intervals that have samples,
+   * keyed by interval index from `start`; the average is unrounded.
+   */
+  async getLatencyByInterval(
+    monitor_tag: string,
+    start: number,
+    end: number,
+    intervalSeconds: number,
+  ): Promise<Array<{ idx: number; avgLatency: number; minLatency: number; maxLatency: number }>> {
+    const client = (this.knex.client as any).config.client;
+    const isSQLite = client === "better-sqlite3" || client === "sqlite3";
+    const idxExpr = isSQLite ? `CAST((timestamp - ?) / ? AS INT)` : `FLOOR((timestamp - ?) / ?)`;
+    const result = await this.knex.raw(
+      `SELECT ${idxExpr} AS idx, AVG(latency) AS avg_latency, MIN(latency) AS min_latency, MAX(latency) AS max_latency
+       FROM monitoring_data
+       WHERE monitor_tag = ? AND timestamp >= ? AND timestamp < ? AND latency > 0
+       GROUP BY idx
+       ORDER BY idx ASC`,
+      [start, intervalSeconds, monitor_tag, start, end],
+    );
+    const rows: any[] = Array.isArray(result) ? (Array.isArray(result[0]) ? result[0] : result) : result.rows || [];
+    return rows.map((r: any) => ({
+      idx: Number(r.idx),
+      avgLatency: Number(r.avg_latency),
+      minLatency: Number(r.min_latency),
+      maxLatency: Number(r.max_latency),
+    }));
   }
 
   async getLatestMonitoringData(monitor_tag: string): Promise<MonitoringData | undefined> {
@@ -262,10 +339,41 @@ export class MonitoringRepository extends BaseRepository {
       .first();
   }
 
+  /** Rebuilds every rollup bucket for one monitor, in a single transaction. */
+  async rebuildAllBucketsForTag(monitor_tag: string): Promise<number> {
+    return await this.knex.transaction(async (trx: KnexType.Transaction) => {
+      return await rebuildAllBucketsForTag(trx, monitor_tag);
+    });
+  }
+
+  /** Compares the rollup against the raw rows and returns any difference. */
+  async verifyBucketsForTag(monitor_tag: string, fromTs: number, toTs: number) {
+    return await verifyBucketsForTag(this.knex, monitor_tag, fromTs, toTs);
+  }
+
   async background(retentionDays: number = 100): Promise<number> {
     const safeRetentionDays = Math.max(1, Math.floor(retentionDays || 100));
     const cutoffTimestamp = GetMinuteStartNowTimestampUTC() - 86400 * safeRetentionDays;
-    return await this.knex("monitoring_data").where("timestamp", "<", cutoffTimestamp).del();
+
+    return await this.knex.transaction(async (trx: KnexType.Transaction) => {
+      const deleted = await trx("monitoring_data").where("timestamp", "<", cutoffTimestamp).del();
+
+      // Buckets that fall entirely before the cutoff go with the raw rows.
+      await deleteBucketsBefore(trx, cutoffTimestamp);
+
+      // The cutoff is minute aligned, so it usually lands inside a bucket, and
+      // that straddling bucket still holds the rows at or after the cutoff.
+      // Walk the monitors table rather than asking monitoring_data which tags
+      // were touched: the monitor list is small and already indexed, while that
+      // question means a second scan of everything the delete just matched.
+      // Rebuilding a bucket with no rows behind it is a no-op.
+      const monitors = (await trx("monitors").select("tag")) as Array<{ tag: string }>;
+      for (const monitor of monitors) {
+        await rebuildBuckets(trx, monitor.tag, cutoffTimestamp, cutoffTimestamp);
+      }
+
+      return deleted;
+    });
   }
 
   async consecutivelyStatusFor(monitor_tag: string, status: string, lastX: number): Promise<boolean> {
@@ -395,14 +503,22 @@ export class MonitoringRepository extends BaseRepository {
 
     // Recovery (confirmed UP): rows become the UP side — clear any held error text in one update.
     if (confirmThreshold === null) {
-      return await this.knex("monitoring_data")
-        .where("monitor_tag", monitor_tag)
-        .whereIn("timestamp", timestamps)
-        .whereNotNull("raw_status")
-        .update({
-          status: this.knex.ref("raw_status"),
-          error_message: null,
-        });
+      return await this.knex.transaction(async (trx: KnexType.Transaction) => {
+        const updated = await trx("monitoring_data")
+          .where("monitor_tag", monitor_tag)
+          .whereIn("timestamp", timestamps)
+          .whereNotNull("raw_status")
+          .update({
+            status: trx.ref("raw_status"),
+            error_message: null,
+          });
+
+        // This rewrites status on existing rows, so the buckets behind them are
+        // now stale. Same span handling as the confirmed-unhealthy branch below.
+        await rebuildBuckets(trx, monitor_tag, Math.min(...timestamps), Math.max(...timestamps));
+
+        return updated;
+      });
     }
 
     // Confirmed unhealthy: set each row's status from its observed raw_status and APPEND a
@@ -435,6 +551,13 @@ export class MonitoringRepository extends BaseRepository {
           .where({ monitor_tag, timestamp: row.timestamp })
           .update({ status: row.raw_status, error_message: nextMessage });
       }
+
+      // The grace window can straddle midnight, so this can rewrite yesterday's
+      // rows as well as today's. Rebuild across the whole span it touched.
+      if (timestamps.length > 0) {
+        await rebuildBuckets(trx, monitor_tag, Math.min(...timestamps), Math.max(...timestamps));
+      }
+
       return updated;
     });
   }
@@ -481,25 +604,86 @@ export class MonitoringRepository extends BaseRepository {
         results.push(result);
       }
 
+      // An admin can rewrite any past range from the manage UI, so rebuild every
+      // bucket the edit touched.
+      await rebuildBuckets(trx, monitor_tag, start, end);
+
       return results;
     });
   }
 
+  /**
+   * Deletes a monitor's whole history in short transactions of PURGE_WINDOW_SECONDS each,
+   * yielding to the event loop between them. One transaction over months of rows holds
+   * SQLite's single connection for minutes, so health checks time out and every other request
+   * waits. Each chunk rebuilds its own buckets in the same transaction, so the rollup never
+   * disagrees with the raw rows; a final pass catches checks written while it ran.
+   */
+  async purgeMonitorDataByTag(tag: string): Promise<number> {
+    const PURGE_WINDOW_SECONDS = 3 * 86400;
+    const bounds = (await this.knex("monitoring_data")
+      .where("monitor_tag", tag)
+      .min("timestamp as lo")
+      .max("timestamp as hi")
+      .first()) as { lo: number | null; hi: number | null } | undefined;
+    let deleted = 0;
+    if (bounds?.lo != null && bounds?.hi != null) {
+      for (let from = Number(bounds.lo); from <= Number(bounds.hi); from += PURGE_WINDOW_SECONDS) {
+        const to = from + PURGE_WINDOW_SECONDS;
+        deleted += await this.knex.transaction(async (trx: KnexType.Transaction) => {
+          const n = await trx("monitoring_data")
+            .where("monitor_tag", tag)
+            .where("timestamp", ">=", from)
+            .where("timestamp", "<", to)
+            .del();
+          await rebuildBuckets(trx, tag, from, to - 1);
+          return n;
+        });
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+    deleted += await this.knex.transaction(async (trx: KnexType.Transaction) => {
+      const n = await trx("monitoring_data").where("monitor_tag", tag).del();
+      await rebuildAllBucketsForTag(trx, tag);
+      return n;
+    });
+    return deleted;
+  }
+
   async deleteMonitorDataByTag(tag?: string, start?: number, end?: number, status?: MonitoringStatus): Promise<number> {
-    const query = this.knex("monitoring_data");
-    if (tag) {
-      query.where("monitor_tag", tag);
+    if (tag && start === undefined && end === undefined && !status) {
+      return await this.purgeMonitorDataByTag(tag);
     }
-    if (start !== undefined) {
-      query.where("timestamp", ">=", start);
-    }
-    if (end !== undefined) {
-      query.where("timestamp", "<=", end);
-    }
-    if (status) {
-      query.where("status", status);
-    }
-    return await query.del();
+    return await this.knex.transaction(async (trx: KnexType.Transaction) => {
+      const applyFilters = (q: KnexType.QueryBuilder) => {
+        if (tag) q.where("monitor_tag", tag);
+        if (start !== undefined) q.where("timestamp", ">=", start);
+        if (end !== undefined) q.where("timestamp", "<=", end);
+        if (status) q.where("status", status);
+        return q;
+      };
+
+      // Every argument is optional, so this can delete anything from one minute
+      // of one monitor up to the entire table. Collect the affected monitors
+      // BEFORE the delete, while their raw rows still exist.
+      const affected = (await applyFilters(trx("monitoring_data")).distinct("monitor_tag")) as Array<{
+        monitor_tag: string;
+      }>;
+
+      const deleted = await applyFilters(trx("monitoring_data")).del();
+
+      for (const row of affected) {
+        if (start !== undefined && end !== undefined) {
+          await rebuildBuckets(trx, row.monitor_tag, start, end);
+        } else {
+          // An open-ended delete has no bounded window to rebuild, so rebuild
+          // the monitor wholesale rather than guess at the range.
+          await rebuildAllBucketsForTag(trx, row.monitor_tag);
+        }
+      }
+
+      return deleted;
+    });
   }
 
   /**
@@ -516,6 +700,14 @@ export class MonitoringRepository extends BaseRepository {
     intervalInSeconds: number,
     numberOfPoints: number,
   ): Promise<Array<TimestampStatusCount>> {
+    // One monitor only: merging several tags into one series needs latency sums and
+    // counts across tags, which the per-tag rows no longer carry, so those stay raw.
+    const singleTag = Array.isArray(monitorTag) ? (monitorTag.length === 1 ? monitorTag[0] : null) : monitorTag;
+    if (singleTag !== null && (await this.rollupReadable(startTimestamp, intervalInSeconds))) {
+      const rows = await readIntervalCountsFromBuckets(this.knex, [singleTag], startTimestamp, intervalInSeconds, numberOfPoints);
+      return rows.map(({ monitor_tag: _tag, ...rest }) => rest);
+    }
+
     const endTimestamp = startTimestamp + numberOfPoints * intervalInSeconds;
 
     // Determine database client to use appropriate timestamp arithmetic
@@ -605,6 +797,10 @@ export class MonitoringRepository extends BaseRepository {
   ): Promise<Array<TimestampStatusCountByMonitor>> {
     if (!monitorTags || monitorTags.length === 0) {
       return [];
+    }
+
+    if (await this.rollupReadable(startTimestamp, intervalInSeconds)) {
+      return await readIntervalCountsFromBuckets(this.knex, monitorTags, startTimestamp, intervalInSeconds, numberOfPoints);
     }
 
     const endTimestamp = startTimestamp + numberOfPoints * intervalInSeconds;

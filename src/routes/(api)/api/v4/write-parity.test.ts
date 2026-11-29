@@ -58,6 +58,7 @@ import * as monitors from "./monitors/+server";
 import * as monitor from "./monitors/[monitor_tag]/+server";
 import * as monitorData from "./monitors/[monitor_tag]/data/+server";
 import * as monitorDataPoint from "./monitors/[monitor_tag]/data/[timestamp]/+server";
+import * as monitorAlertConfigs from "./monitors/[monitor_tag]/alert-configs/+server";
 import * as pages from "./pages/+server";
 import * as page from "./pages/[page_path]/+server";
 import * as siteKey from "./site/[config_key]/+server";
@@ -1008,6 +1009,11 @@ const writeTargets: Record<string, (f: Fixture) => Promise<WriteTarget>> = {
     valid: {},
     locals: await monitorLocals("api"),
   }),
+  "PUT /api/v4/monitors/{monitor_tag}/alert-configs": async () => ({
+    handler: monitorAlertConfigs.PUT,
+    valid: { alert_config_ids: [] },
+    locals: await monitorLocals("api"),
+  }),
   "PATCH /api/v4/monitors/{monitor_tag}/data": async () => ({
     handler: monitorData.PATCH,
     valid: { start_ts: T0, end_ts: T0 + 120, status: "UP", latency: 10 },
@@ -1120,5 +1126,20 @@ describe("a v4 write body follows static/api-references/v4.json", () => {
       f = await seed();
     }
     expect(failures.join("\n")).toBe("");
+  });
+});
+
+describe("PATCH /api/v4/pages/{page_path} monitors", () => {
+  it("keeps the per-page settings of monitors that stay when the list is replaced", async () => {
+    await seed();
+    const statusPage = await db.getPageByPath("status");
+    const settings = JSON.stringify({ hidden_from_summary: true });
+    await knex("pages_monitors").where({ page_id: statusPage!.id, monitor_tag: "api" }).update({ monitor_settings_json: settings });
+
+    await v4(page.PATCH, { monitors: ["web", "api"] }, await pageLocals("status"));
+
+    const rows = await knex("pages_monitors").where({ page_id: statusPage!.id }).orderBy("position");
+    expect(rows.map((r) => r.monitor_tag)).toEqual(["web", "api"]);
+    expect(rows.find((r) => r.monitor_tag === "api")?.monitor_settings_json).toBe(settings);
   });
 });

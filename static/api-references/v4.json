@@ -440,6 +440,143 @@
         }
       }
     },
+    "/api/v4/monitors/{monitor_tag}/alert-configs": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/MonitorTag"
+        }
+      ],
+      "get": {
+        "tags": [
+          "Monitors"
+        ],
+        "operationId": "getMonitorAlertConfigs",
+        "summary": "Get monitor alert configs",
+        "description": "Ids of the alert configurations this monitor belongs to.",
+        "responses": {
+          "200": {
+            "description": "Alert config ids",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "monitor_tag",
+                    "alert_config_ids"
+                  ],
+                  "properties": {
+                    "monitor_tag": {
+                      "type": "string"
+                    },
+                    "alert_config_ids": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Monitors"
+        ],
+        "operationId": "setMonitorAlertConfigs",
+        "summary": "Set monitor alert configs",
+        "description": "Makes the monitor a member of exactly these alert configurations. Idempotent. Only this monitor's links change: no configuration is created or deleted. Leaving a configuration also clears this monitor's alert state for it. Refused with 409 if it would leave a configuration with no monitors.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "alert_config_ids"
+                ],
+                "properties": {
+                  "alert_config_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Membership after the change, and what changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "monitor_tag",
+                    "alert_config_ids",
+                    "added",
+                    "removed"
+                  ],
+                  "properties": {
+                    "monitor_tag": {
+                      "type": "string"
+                    },
+                    "alert_config_ids": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer"
+                      }
+                    },
+                    "added": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer"
+                      }
+                    },
+                    "removed": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Would leave an alert configuration with no monitors",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v4/incidents": {
       "get": {
         "tags": ["Incidents"],
