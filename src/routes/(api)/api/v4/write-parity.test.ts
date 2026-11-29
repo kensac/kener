@@ -1128,3 +1128,18 @@ describe("a v4 write body follows static/api-references/v4.json", () => {
     expect(failures.join("\n")).toBe("");
   });
 });
+
+describe("PATCH /api/v4/pages/{page_path} monitors", () => {
+  it("keeps the per-page settings of monitors that stay when the list is replaced", async () => {
+    await seed();
+    const statusPage = await db.getPageByPath("status");
+    const settings = JSON.stringify({ hidden_from_summary: true });
+    await knex("pages_monitors").where({ page_id: statusPage!.id, monitor_tag: "api" }).update({ monitor_settings_json: settings });
+
+    await v4(page.PATCH, { monitors: ["web", "api"] }, await pageLocals("status"));
+
+    const rows = await knex("pages_monitors").where({ page_id: statusPage!.id }).orderBy("position");
+    expect(rows.map((r) => r.monitor_tag)).toEqual(["web", "api"]);
+    expect(rows.find((r) => r.monitor_tag === "api")?.monitor_settings_json).toBe(settings);
+  });
+});
