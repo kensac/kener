@@ -6,6 +6,9 @@ import {
   rebuildAllBucketsForTag,
   deleteBucketsBefore,
   verifyBucketsForTag,
+  windowFitsBuckets,
+  readIntervalCountsFromBuckets,
+  ROLLUP_BACKFILL_STATE_KEY,
 } from "./monitoringBuckets.js";
 import type { MonitoringStatus } from "../../../types/status.js";
 import { GetMinuteStartNowTimestampUTC } from "../../tool.js";
@@ -45,6 +48,35 @@ const OVERLAY_TYPES = [GC.INCIDENT, GC.MAINTENANCE];
  * Repository for monitoring data operations
  */
 export class MonitoringRepository extends BaseRepository {
+  /** Set once the backfill reports done; it never goes back, so it is cached for the process. */
+  private rollupDone = false;
+  /** When the backfill state was last read while not done, to re-read it at most once a minute. */
+  private rollupCheckedAt = 0;
+
+  /**
+   * Whether an interval aggregation over [startTimestamp, +interval*n) can be
+   * served from monitoring_data_bucket instead of the raw rows: reads are not
+   * disabled (KENER_ROLLUP_READS=false), the window is bucket aligned, and the
+   * backfill has finished, so every monitor's history is in the rollup. Writes
+   * keep the rollup current in the same transaction, so nothing newer is missing.
+   */
+  protected async rollupReadable(startTimestamp: number, intervalInSeconds: number): Promise<boolean> {
+    if (process.env.KENER_ROLLUP_READS === "false") return false;
+    if (!windowFitsBuckets(startTimestamp, intervalInSeconds)) return false;
+    if (this.rollupDone) return true;
+    const now = Date.now();
+    if (now - this.rollupCheckedAt < 60_000) return false;
+    this.rollupCheckedAt = now;
+    try {
+      const row = await this.knex("site_data").where("key", ROLLUP_BACKFILL_STATE_KEY).first();
+      const state = row?.value ? (JSON.parse(row.value) as { done?: boolean }) : {};
+      this.rollupDone = state.done === true;
+    } catch {
+      this.rollupDone = false;
+    }
+    return this.rollupDone;
+  }
+
   async insertMonitoringData(data: MonitoringDataInsert): Promise<MonitoringData | null> {
     const { monitor_tag, timestamp, status, latency, type, error_message, raw_status } = data;
 
@@ -594,6 +626,14 @@ export class MonitoringRepository extends BaseRepository {
     intervalInSeconds: number,
     numberOfPoints: number,
   ): Promise<Array<TimestampStatusCount>> {
+    // One monitor only: merging several tags into one series needs latency sums and
+    // counts across tags, which the per-tag rows no longer carry, so those stay raw.
+    const singleTag = Array.isArray(monitorTag) ? (monitorTag.length === 1 ? monitorTag[0] : null) : monitorTag;
+    if (singleTag !== null && (await this.rollupReadable(startTimestamp, intervalInSeconds))) {
+      const rows = await readIntervalCountsFromBuckets(this.knex, [singleTag], startTimestamp, intervalInSeconds, numberOfPoints);
+      return rows.map(({ monitor_tag: _tag, ...rest }) => rest);
+    }
+
     const endTimestamp = startTimestamp + numberOfPoints * intervalInSeconds;
 
     // Determine database client to use appropriate timestamp arithmetic
@@ -683,6 +723,10 @@ export class MonitoringRepository extends BaseRepository {
   ): Promise<Array<TimestampStatusCountByMonitor>> {
     if (!monitorTags || monitorTags.length === 0) {
       return [];
+    }
+
+    if (await this.rollupReadable(startTimestamp, intervalInSeconds)) {
+      return await readIntervalCountsFromBuckets(this.knex, monitorTags, startTimestamp, intervalInSeconds, numberOfPoints);
     }
 
     const endTimestamp = startTimestamp + numberOfPoints * intervalInSeconds;

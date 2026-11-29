@@ -1,5 +1,5 @@
 import db from "$lib/server/db/db";
-import { rebuildAllBucketsForTag } from "../db/repositories/monitoringBuckets.js";
+import { rebuildAllBucketsForTag, ROLLUP_BACKFILL_STATE_KEY } from "../db/repositories/monitoringBuckets.js";
 
 /**
  * One-time backfill of monitoring_data_bucket from the existing raw history.
@@ -10,10 +10,10 @@ import { rebuildAllBucketsForTag } from "../db/repositories/monitoringBuckets.js
  * did. Here it runs after startup, one monitor at a time, and records progress
  * so a restart continues instead of beginning again.
  *
- * Nothing reads the rollup yet. This only fills it so it can be checked against
- * the raw data before any read path is switched over.
+ * The status page bars read the rollup once this records `done`; until then they
+ * stay on the raw rows (MonitoringRepository.rollupReadable).
  */
-const STATE_KEY = "monitoringRollupBackfill";
+const STATE_KEY = ROLLUP_BACKFILL_STATE_KEY;
 
 interface BackfillState {
   done: boolean;

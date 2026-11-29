@@ -233,3 +233,98 @@ export async function verifyBucketsForTag(
 
   return out;
 }
+
+/** site_data key the backfill records its progress under; `done: true` once every monitor is built. */
+export const ROLLUP_BACKFILL_STATE_KEY = "monitoringRollupBackfill";
+
+/**
+ * Whether a window can be answered from the rollup exactly: it must start on a
+ * bucket boundary and step in whole buckets. The status page always qualifies,
+ * since it asks for days starting at the viewer's midnight, and every IANA
+ * offset is a whole number of 15 minute steps.
+ */
+export function windowFitsBuckets(startTimestamp: number, intervalInSeconds: number): boolean {
+  return (
+    Number.isInteger(startTimestamp) &&
+    Number.isInteger(intervalInSeconds) &&
+    intervalInSeconds > 0 &&
+    startTimestamp % BUCKET_SECONDS === 0 &&
+    intervalInSeconds % BUCKET_SECONDS === 0
+  );
+}
+
+export interface IntervalCountRow {
+  monitor_tag: string;
+  ts: number;
+  countOfUp: number;
+  countOfDown: number;
+  countOfDegraded: number;
+  countOfMaintenance: number;
+  avgLatency: number;
+  maxLatency: number;
+  minLatency: number;
+}
+
+/**
+ * The rollup equivalent of the raw interval aggregation: the same counts and
+ * latency figures per (monitor, interval), summed from 15 minute buckets.
+ * The average is the latency sum over the latency count, which equals the raw
+ * AVG(latency); an interval with no latency samples reports 0, as the raw path
+ * does after its `Number(null) || 0`.
+ */
+export async function readIntervalCountsFromBuckets(
+  knex: Knex | Knex.Transaction,
+  monitorTags: string[],
+  startTimestamp: number,
+  intervalInSeconds: number,
+  numberOfPoints: number,
+): Promise<IntervalCountRow[]> {
+  if (monitorTags.length === 0) return [];
+  const endTimestamp = startTimestamp + numberOfPoints * intervalInSeconds;
+  const tsExpr = isSingleWriter(knex) ? `CAST((bucket_ts - ?) / ? AS INT) * ? + ?` : `FLOOR((bucket_ts - ?) / ?) * ? + ?`;
+  const sql = `
+    SELECT
+      monitor_tag,
+      ${tsExpr} AS ts,
+      SUM(count_of_up) AS count_of_up,
+      SUM(count_of_down) AS count_of_down,
+      SUM(count_of_degraded) AS count_of_degraded,
+      SUM(count_of_maintenance) AS count_of_maintenance,
+      SUM(latency_sum) AS latency_sum,
+      SUM(latency_count) AS latency_count,
+      MAX(max_latency) AS max_latency,
+      MIN(min_latency) AS min_latency
+    FROM monitoring_data_bucket
+    WHERE monitor_tag IN (${monitorTags.map(() => "?").join(", ")}) AND bucket_ts >= ? AND bucket_ts < ?
+    GROUP BY monitor_tag, ts
+    ORDER BY monitor_tag ASC, ts ASC
+  `;
+  const result = await knex.raw(sql, [
+    startTimestamp,
+    intervalInSeconds,
+    intervalInSeconds,
+    startTimestamp,
+    ...monitorTags,
+    startTimestamp,
+    endTimestamp,
+  ]);
+  const rows: Array<Record<string, unknown>> = Array.isArray(result)
+    ? Array.isArray(result[0])
+      ? result[0]
+      : result
+    : (result.rows ?? []);
+  return rows.map((r) => {
+    const count = Number(r.latency_count ?? 0);
+    return {
+      monitor_tag: String(r.monitor_tag),
+      ts: Number(r.ts),
+      countOfUp: Number(r.count_of_up) || 0,
+      countOfDown: Number(r.count_of_down) || 0,
+      countOfDegraded: Number(r.count_of_degraded) || 0,
+      countOfMaintenance: Number(r.count_of_maintenance) || 0,
+      avgLatency: count > 0 ? Number(r.latency_sum) / count : 0,
+      maxLatency: Number(r.max_latency) || 0,
+      minLatency: Number(r.min_latency) || 0,
+    };
+  });
+}
