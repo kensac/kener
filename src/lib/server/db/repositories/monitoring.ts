@@ -612,7 +612,48 @@ export class MonitoringRepository extends BaseRepository {
     });
   }
 
+  /**
+   * Deletes a monitor's whole history in short transactions of PURGE_WINDOW_SECONDS each,
+   * yielding to the event loop between them. One transaction over months of rows holds
+   * SQLite's single connection for minutes, so health checks time out and every other request
+   * waits. Each chunk rebuilds its own buckets in the same transaction, so the rollup never
+   * disagrees with the raw rows; a final pass catches checks written while it ran.
+   */
+  async purgeMonitorDataByTag(tag: string): Promise<number> {
+    const PURGE_WINDOW_SECONDS = 3 * 86400;
+    const bounds = (await this.knex("monitoring_data")
+      .where("monitor_tag", tag)
+      .min("timestamp as lo")
+      .max("timestamp as hi")
+      .first()) as { lo: number | null; hi: number | null } | undefined;
+    let deleted = 0;
+    if (bounds?.lo != null && bounds?.hi != null) {
+      for (let from = Number(bounds.lo); from <= Number(bounds.hi); from += PURGE_WINDOW_SECONDS) {
+        const to = from + PURGE_WINDOW_SECONDS;
+        deleted += await this.knex.transaction(async (trx: KnexType.Transaction) => {
+          const n = await trx("monitoring_data")
+            .where("monitor_tag", tag)
+            .where("timestamp", ">=", from)
+            .where("timestamp", "<", to)
+            .del();
+          await rebuildBuckets(trx, tag, from, to - 1);
+          return n;
+        });
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+    deleted += await this.knex.transaction(async (trx: KnexType.Transaction) => {
+      const n = await trx("monitoring_data").where("monitor_tag", tag).del();
+      await rebuildAllBucketsForTag(trx, tag);
+      return n;
+    });
+    return deleted;
+  }
+
   async deleteMonitorDataByTag(tag?: string, start?: number, end?: number, status?: MonitoringStatus): Promise<number> {
+    if (tag && start === undefined && end === undefined && !status) {
+      return await this.purgeMonitorDataByTag(tag);
+    }
     return await this.knex.transaction(async (trx: KnexType.Transaction) => {
       const applyFilters = (q: KnexType.QueryBuilder) => {
         if (tag) q.where("monitor_tag", tag);
