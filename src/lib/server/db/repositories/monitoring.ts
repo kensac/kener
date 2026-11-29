@@ -109,6 +109,39 @@ export class MonitoringRepository extends BaseRepository {
       .orderBy("timestamp", "asc");
   }
 
+  /**
+   * Latency per fixed interval over [start, end), counting only positive latencies, for the
+   * latency chart. Aggregated in SQL so it reads the (monitor_tag, timestamp, status, latency)
+   * covering index alone, instead of fetching every raw row into the app: a 30 day chart is
+   * 43,200 rows, each a random table read when cold. Returns only intervals that have samples,
+   * keyed by interval index from `start`; the average is unrounded.
+   */
+  async getLatencyByInterval(
+    monitor_tag: string,
+    start: number,
+    end: number,
+    intervalSeconds: number,
+  ): Promise<Array<{ idx: number; avgLatency: number; minLatency: number; maxLatency: number }>> {
+    const client = (this.knex.client as any).config.client;
+    const isSQLite = client === "better-sqlite3" || client === "sqlite3";
+    const idxExpr = isSQLite ? `CAST((timestamp - ?) / ? AS INT)` : `FLOOR((timestamp - ?) / ?)`;
+    const result = await this.knex.raw(
+      `SELECT ${idxExpr} AS idx, AVG(latency) AS avg_latency, MIN(latency) AS min_latency, MAX(latency) AS max_latency
+       FROM monitoring_data
+       WHERE monitor_tag = ? AND timestamp >= ? AND timestamp < ? AND latency > 0
+       GROUP BY idx
+       ORDER BY idx ASC`,
+      [start, intervalSeconds, monitor_tag, start, end],
+    );
+    const rows: any[] = Array.isArray(result) ? (Array.isArray(result[0]) ? result[0] : result) : result.rows || [];
+    return rows.map((r: any) => ({
+      idx: Number(r.idx),
+      avgLatency: Number(r.avg_latency),
+      minLatency: Number(r.min_latency),
+      maxLatency: Number(r.max_latency),
+    }));
+  }
+
   async getLatestMonitoringData(monitor_tag: string): Promise<MonitoringData | undefined> {
     return await this.knex("monitoring_data")
       .where("monitor_tag", monitor_tag)
