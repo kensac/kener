@@ -270,7 +270,8 @@ export interface IntervalCountRow {
  * The rollup equivalent of the raw interval aggregation: the same counts and
  * latency figures per (monitor, interval), summed from 15 minute buckets.
  * latencyCount is the summed per-bucket COUNT(latency), which equals the raw
- * COUNT(latency) for the interval, so callers can weigh averages by it. The average is the latency sum over the latency count, which equals the raw
+ * COUNT(latency) for the interval, so callers can weigh averages by it.
+ * The average is the latency sum over the latency count, which equals the raw
  * AVG(latency); an interval with no latency samples reports 0, as the raw path
  * does after its `Number(null) || 0`.
  */
