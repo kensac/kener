@@ -147,6 +147,7 @@ class DbImpl {
   addUserToRole!: UsersRepository["addUserToRole"];
   removeUserFromRole!: UsersRepository["removeUserFromRole"];
   getUserPermissionIds!: UsersRepository["getUserPermissionIds"];
+  getUserPermissionIdsAllRoles!: UsersRepository["getUserPermissionIdsAllRoles"];
   getUserRoleIds!: UsersRepository["getUserRoleIds"];
 
   // ============ OIDC ============
@@ -536,6 +537,7 @@ class DbImpl {
     this.addUserToRole = this.users.addUserToRole.bind(this.users);
     this.removeUserFromRole = this.users.removeUserFromRole.bind(this.users);
     this.getUserPermissionIds = this.users.getUserPermissionIds.bind(this.users);
+    this.getUserPermissionIdsAllRoles = this.users.getUserPermissionIdsAllRoles.bind(this.users);
     this.getUserRoleIds = this.users.getUserRoleIds.bind(this.users);
 
     // OIDC
