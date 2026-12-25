@@ -57,49 +57,27 @@ export default async function get(req: APIServerRequest): Promise<Response> {
   const now = GetMinuteStartNowTimestampUTC();
   const startTimestamp = now - rangeConfig.minutes * 60;
 
-  // Fetch raw monitoring data
-  const rawData = await db.getMonitoringData(monitor.tag, startTimestamp, now);
+  const intervalSeconds = rangeConfig.avgInterval * 60;
+  // Aggregated in the database: one row per interval with samples, instead of every raw row.
+  const byInterval = new Map(
+    (await db.getLatencyByInterval(monitor.tag, startTimestamp, now, intervalSeconds)).map((r) => [r.idx, r]),
+  );
 
-  // Aggregate data by intervals
   const aggregatedData: {
     timestamp: number;
     avgLatency: number | null;
     minLatency: number | null;
     maxLatency: number | null;
   }[] = [];
-  const intervalSeconds = rangeConfig.avgInterval * 60;
 
-  // Create time buckets
-  let bucketStart = startTimestamp;
-  while (bucketStart < now) {
-    const bucketEnd = bucketStart + intervalSeconds;
-
-    // Find all data points in this bucket
-    const bucketData = rawData.filter((d) => d.timestamp >= bucketStart && d.timestamp < bucketEnd);
-
-    // Calculate aggregates for latency
-    const validLatencies = bucketData
-      .filter((d) => d.latency !== null && d.latency !== undefined && d.latency > 0)
-      .map((d) => d.latency as number);
-
-    let avgLatency: number | null = null;
-    let minLatency: number | null = null;
-    let maxLatency: number | null = null;
-
-    if (validLatencies.length > 0) {
-      avgLatency = Math.round(validLatencies.reduce((sum, l) => sum + l, 0) / validLatencies.length);
-      minLatency = Math.min(...validLatencies);
-      maxLatency = Math.max(...validLatencies);
-    }
-
+  for (let idx = 0, bucketStart = startTimestamp; bucketStart < now; idx++, bucketStart += intervalSeconds) {
+    const row = byInterval.get(idx);
     aggregatedData.push({
       timestamp: bucketStart + Math.floor(intervalSeconds / 2), // Use middle of bucket as timestamp
-      avgLatency,
-      minLatency,
-      maxLatency,
+      avgLatency: row ? Math.round(row.avgLatency) : null,
+      minLatency: row ? row.minLatency : null,
+      maxLatency: row ? row.maxLatency : null,
     });
-
-    bucketStart = bucketEnd;
   }
 
   return json({

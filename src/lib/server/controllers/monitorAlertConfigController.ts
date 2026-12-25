@@ -629,3 +629,27 @@ export async function DeleteMonitorAlertV2(id: number): Promise<boolean> {
   const deleted = await db.deleteMonitorAlertV2(id);
   return deleted > 0;
 }
+
+/**
+ * Alert config ids a monitor belongs to.
+ */
+export async function GetAlertConfigIdsForMonitor(monitorTag: string): Promise<number[]> {
+  return await db.getAlertConfigIdsForMonitor(monitorTag);
+}
+
+/**
+ * Make a monitor a member of exactly `configIds`, touching only its own links (see
+ * MonitorAlertConfigRepository.setAlertConfigIdsForMonitor). Throws if an id does not exist,
+ * or AlertConfigWouldBeEmptyError if a config would be left with no monitors.
+ */
+export async function SetAlertConfigIdsForMonitor(
+  monitorTag: string,
+  configIds: number[],
+): Promise<{ added: number[]; removed: number[] }> {
+  for (const id of configIds) {
+    if (!(await db.getMonitorAlertConfigById(id))) {
+      throw new Error(`Monitor alert config with id '${id}' not found`);
+    }
+  }
+  return await db.setAlertConfigIdsForMonitor(monitorTag, configIds);
+}
