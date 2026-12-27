@@ -127,7 +127,8 @@ class DbImpl {
   updateUserName!: UsersRepository["updateUserName"];
   updateUserRoles!: UsersRepository["updateUserRoles"];
   updateUserIsActive!: UsersRepository["updateUserIsActive"];
-  updateUserPasswordById!: UsersRepository["updateUserPasswordById"];
+  endUserSessions!: UsersRepository["endUserSessions"];
+  replaceUserPassword!: UsersRepository["replaceUserPassword"];
   updateIsVerified!: UsersRepository["updateIsVerified"];
   updateUserProfile!: UsersRepository["updateUserProfile"];
 
@@ -335,7 +336,6 @@ class DbImpl {
   addMonitorsToAlertConfig!: MonitorAlertConfigRepository["addMonitorsToAlertConfig"];
   getAlertConfigIdsForMonitor!: MonitorAlertConfigRepository["getAlertConfigIdsForMonitor"];
   setAlertConfigIdsForMonitor!: MonitorAlertConfigRepository["setAlertConfigIdsForMonitor"];
-  removeAllMonitorsFromAlertConfig!: MonitorAlertConfigRepository["removeAllMonitorsFromAlertConfig"];
   replaceAlertConfigMonitors!: MonitorAlertConfigRepository["replaceAlertConfigMonitors"];
   getAlertConfigMonitorTags!: MonitorAlertConfigRepository["getAlertConfigMonitorTags"];
 
@@ -344,6 +344,7 @@ class DbImpl {
   updateMonitorAlertV2!: MonitorAlertConfigRepository["updateMonitorAlertV2"];
   updateMonitorAlertV2Status!: MonitorAlertConfigRepository["updateMonitorAlertV2Status"];
   getMonitorAlertV2ById!: MonitorAlertConfigRepository["getMonitorAlertV2ById"];
+  getLatestMonitorAlertV2!: MonitorAlertConfigRepository["getLatestMonitorAlertV2"];
   getMonitorAlertsV2!: MonitorAlertConfigRepository["getMonitorAlertsV2"];
   getMonitorAlertsV2ByConfigId!: MonitorAlertConfigRepository["getMonitorAlertsV2ByConfigId"];
   hasTriggeredAlertForConfig!: MonitorAlertConfigRepository["hasTriggeredAlertForConfig"];
@@ -512,7 +513,8 @@ class DbImpl {
     this.updateUserName = this.users.updateUserName.bind(this.users);
     this.updateUserRoles = this.users.updateUserRoles.bind(this.users);
     this.updateUserIsActive = this.users.updateUserIsActive.bind(this.users);
-    this.updateUserPasswordById = this.users.updateUserPasswordById.bind(this.users);
+    this.endUserSessions = this.users.endUserSessions.bind(this.users);
+    this.replaceUserPassword = this.users.replaceUserPassword.bind(this.users);
     this.updateIsVerified = this.users.updateIsVerified.bind(this.users);
     this.createNewApiKey = this.users.createNewApiKey.bind(this.users);
     this.updateApiKeyStatus = this.users.updateApiKeyStatus.bind(this.users);
@@ -779,9 +781,10 @@ class DbImpl {
 
     // Monitor Alert Config Monitors
     this.addMonitorsToAlertConfig = this.monitorAlertConfig.addMonitorsToAlertConfig.bind(this.monitorAlertConfig);
-    this.getAlertConfigIdsForMonitor = this.monitorAlertConfig.getAlertConfigIdsForMonitor.bind(this.monitorAlertConfig);
-    this.setAlertConfigIdsForMonitor = this.monitorAlertConfig.setAlertConfigIdsForMonitor.bind(this.monitorAlertConfig);
-    this.removeAllMonitorsFromAlertConfig = this.monitorAlertConfig.removeAllMonitorsFromAlertConfig.bind(
+    this.getAlertConfigIdsForMonitor = this.monitorAlertConfig.getAlertConfigIdsForMonitor.bind(
+      this.monitorAlertConfig,
+    );
+    this.setAlertConfigIdsForMonitor = this.monitorAlertConfig.setAlertConfigIdsForMonitor.bind(
       this.monitorAlertConfig,
     );
     this.replaceAlertConfigMonitors = this.monitorAlertConfig.replaceAlertConfigMonitors.bind(this.monitorAlertConfig);
@@ -792,6 +795,7 @@ class DbImpl {
     this.updateMonitorAlertV2 = this.monitorAlertConfig.updateMonitorAlertV2.bind(this.monitorAlertConfig);
     this.updateMonitorAlertV2Status = this.monitorAlertConfig.updateMonitorAlertV2Status.bind(this.monitorAlertConfig);
     this.getMonitorAlertV2ById = this.monitorAlertConfig.getMonitorAlertV2ById.bind(this.monitorAlertConfig);
+    this.getLatestMonitorAlertV2 = this.monitorAlertConfig.getLatestMonitorAlertV2.bind(this.monitorAlertConfig);
     this.getMonitorAlertsV2 = this.monitorAlertConfig.getMonitorAlertsV2.bind(this.monitorAlertConfig);
     this.getMonitorAlertsV2ByConfigId = this.monitorAlertConfig.getMonitorAlertsV2ByConfigId.bind(
       this.monitorAlertConfig,

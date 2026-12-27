@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import Knex from "knex";
 import type { Knex as KnexType } from "knex";
 import { MonitoringRepository } from "./monitoring.js";
@@ -71,6 +74,162 @@ describe("MonitoringRepository.getLatestMonitoringDataAllActive", () => {
 
   it("returns [] for an empty tag list", async () => {
     expect(await repo.getLatestMonitoringDataAllActive([])).toEqual([]);
+  });
+});
+
+// #949: a manual write in the past on a NONE monitor that copies its last manual status forward.
+describe("MonitoringRepository.updateMonitoringData with carryForward", () => {
+  const tag = "none-monitor";
+  let db: KnexType;
+  let repo: MonitoringRepository;
+
+  const row = (timestamp: number, status: string, type: string, raw_status: string | null = null) => ({
+    monitor_tag: tag,
+    timestamp,
+    status,
+    type,
+    raw_status,
+    latency: 0,
+  });
+
+  const rows = async () =>
+    (await db("monitoring_data").orderBy("timestamp")).map((r) => [r.timestamp, r.status, r.type, r.raw_status]);
+
+  beforeEach(async () => {
+    db = Knex({ client: "better-sqlite3", connection: { filename: ":memory:" }, useNullAsDefault: true });
+    await db.schema.createTable("monitoring_data", (table) => {
+      table.string("monitor_tag").notNullable();
+      table.integer("timestamp").notNullable();
+      table.string("status");
+      table.float("latency");
+      table.string("type");
+      table.text("error_message");
+      table.text("raw_status");
+      table.primary(["monitor_tag", "timestamp"]);
+    });
+    await db.schema.createTable("monitors", (table) => {
+      table.string("tag").notNullable();
+    });
+    // homelab/perf: manual writes rebuild the rollup in the same transaction.
+    await db.schema.createTable("monitoring_data_bucket", (t) => {
+      t.string("monitor_tag", 255).notNullable();
+      t.integer("bucket_ts").notNullable();
+      t.integer("count_of_up").notNullable().defaultTo(0);
+      t.integer("count_of_down").notNullable().defaultTo(0);
+      t.integer("count_of_degraded").notNullable().defaultTo(0);
+      t.integer("count_of_maintenance").notNullable().defaultTo(0);
+      t.double("latency_sum").notNullable().defaultTo(0);
+      t.integer("latency_count").notNullable().defaultTo(0);
+      t.double("max_latency");
+      t.double("min_latency");
+      t.primary(["monitor_tag", "bucket_ts"]);
+    });
+    repo = new MonitoringRepository(db);
+  });
+
+  afterEach(async () => {
+    await db.destroy();
+  });
+
+  it("rebuilds the buckets of the rows the carry rewrote, past the written range", async () => {
+    // Bucket 0 holds 60..840, bucket 900 holds 900 onward.
+    await db("monitoring_data").insert([60, 960, 1020].map((ts) => row(ts, "UP", "DEFAULT")));
+
+    await repo.updateMonitoringData(tag, 60, 60, "DOWN", "MANUAL", 0, 0, true);
+
+    const buckets = await db("monitoring_data_bucket")
+      .where("monitor_tag", tag)
+      .orderBy("bucket_ts")
+      .select("bucket_ts", "count_of_up", "count_of_down");
+    expect(buckets).toEqual([
+      { bucket_ts: 0, count_of_up: 0, count_of_down: 1 },
+      { bucket_ts: 900, count_of_up: 0, count_of_down: 2 },
+    ]);
+  });
+
+  it("rewrites the default fill after a past manual write", async () => {
+    await db("monitoring_data").insert([60, 120, 180].map((ts) => row(ts, "UP", "DEFAULT")));
+
+    await repo.updateMonitoringData(tag, 60, 60, "DEGRADED", "MANUAL", 100, 0, true);
+
+    expect(await rows()).toEqual([
+      [60, "DEGRADED", "MANUAL", null],
+      [120, "DEGRADED", "MANUAL", "DEGRADED"],
+      [180, "DEGRADED", "MANUAL", "DEGRADED"],
+    ]);
+  });
+
+  it("does not write the copies again when they are already right", async () => {
+    await db("monitoring_data").insert([60, 120, 180].map((ts) => row(ts, "UP", "DEFAULT")));
+    const writtenRows = async () => {
+      const [{ total }] = await db.raw("select total_changes() as total");
+      await repo.updateMonitoringData(tag, 60, 60, "DOWN", "MANUAL", 100, 0, true);
+      return (await db.raw("select total_changes() as total"))[0].total - total;
+    };
+
+    // homelab/perf: each call also rebuilds the one bucket that holds these rows: an insert the first time,
+    // a delete and an insert after that.
+    expect(await writtenRows()).toBe(3 + 1);
+    expect(await writtenRows()).toBe(1 + 2);
+  });
+
+  // In production the scheduler and the web server each have a connection to the same SQLite file.
+  it.each([false, true])(
+    "lets another SQLite connection write until its first write, carryForward %s",
+    async (carry) => {
+      const dir = mkdtempSync(join(tmpdir(), "kener-monitoring-"));
+      const filename = join(dir, "kener.sqlite.db");
+      await db.raw("vacuum into ?", [filename]);
+      const web = Knex({ client: "better-sqlite3", connection: { filename }, useNullAsDefault: true });
+      const schedulerKnex = Knex({ client: "better-sqlite3", connection: { filename }, useNullAsDefault: true });
+      const scheduler = await schedulerKnex.client.acquireConnection();
+      // Without a timeout, a lock fails at once.
+      scheduler.pragma("busy_timeout = 0");
+      const prototype = web.client.constructor.prototype;
+      const query = prototype._query;
+      const schedulerWrite = vi.fn(() =>
+        scheduler
+          .prepare("insert into monitoring_data (monitor_tag, timestamp, status) values (?, 300, 'UP')")
+          .run(tag),
+      );
+      const spy = vi.spyOn(prototype, "_query").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+        // Only the first write to monitoring_data; homelab/perf also inserts into monitoring_data_bucket.
+        if (/^insert into `monitoring_data` /i.test((args[1] as { sql: string }).sql)) schedulerWrite();
+        return query.apply(this, args);
+      });
+      try {
+        await new MonitoringRepository(web).updateMonitoringData(tag, 60, 60, "DOWN", "MANUAL", 0, 0, carry);
+
+        expect(schedulerWrite).toHaveBeenCalledOnce();
+        expect(await web("monitoring_data").orderBy("timestamp").pluck("timestamp")).toEqual([60, 300]);
+      } finally {
+        spy.mockRestore();
+        schedulerKnex.client.releaseConnection(scheduler);
+        await schedulerKnex.destroy();
+        await web.destroy();
+        rmSync(dir, { recursive: true });
+      }
+    },
+  );
+
+  it("rewrites copies of an older manual status, skips overlays, and stops at the next manual write", async () => {
+    await db("monitoring_data").insert([
+      row(60, "UP", "MANUAL", "UP"),
+      row(120, "DOWN", "INCIDENT"),
+      row(180, "UP", "MANUAL", "UP"),
+      row(240, "DOWN", "MANUAL"),
+      row(300, "DOWN", "MANUAL", "DOWN"),
+    ]);
+
+    await repo.updateMonitoringData(tag, 60, 60, "DEGRADED", "MANUAL", 0, 0, true);
+
+    expect(await rows()).toEqual([
+      [60, "DEGRADED", "MANUAL", null],
+      [120, "DOWN", "INCIDENT", null],
+      [180, "DEGRADED", "MANUAL", "DEGRADED"],
+      [240, "DOWN", "MANUAL", null],
+      [300, "DOWN", "MANUAL", "DOWN"],
+    ]);
   });
 });
 

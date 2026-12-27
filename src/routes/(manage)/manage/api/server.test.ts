@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Knex } from "knex";
 import type { Cookies } from "@sveltejs/kit";
 
@@ -27,6 +27,10 @@ import sendEmail from "$lib/server/notification/email_notification";
 import { seed as seedPermissions } from "../../../../../seeds/permissions";
 import { seed as seedRoles } from "../../../../../seeds/roles";
 import { siteDataKeys } from "$lib/server/controllers/siteDataKeys";
+import { GetMonitorsParsed } from "$lib/server/controllers/monitorsController";
+import { SQL_DB_TYPE_RULE } from "$lib/anywhere";
+import * as v4Monitors from "../../../(api)/api/v4/monitors/+server";
+import * as v4Monitor from "../../../(api)/api/v4/monitors/[monitor_tag]/+server";
 import { POST } from "./+server";
 
 const migrations = import.meta.glob<Knex.Migration>("/migrations/*.ts", { eager: true });
@@ -106,18 +110,31 @@ const RAW_SECRETS = [
   "raw-trigger-token",
 ];
 
-type Session = "owner" | "admin" | "editor" | "member" | "role_writer" | "role_mover" | "advanced";
-const cookies = {} as Record<Session, Cookies>;
+type Session =
+  | ("owner" | "admin" | "editor" | "member" | "role_writer" | "role_mover" | "advanced")
+  | ("alert_writer" | "alert_incident" | "alert_trigger");
 const ids = {} as Record<Session | "keyholder" | "spare" | "guest", number>;
 let triggerId: number;
 let mappingId: number;
 let activeKeyId: number;
 let inactiveKeyId: number;
 
+/** Every request of this session then gets a token that is made from the stored password hash. */
+async function signIn(session: Session, user: Awaited<ReturnType<typeof addUser>>) {
+  ids[session] = user.id;
+}
+
+// A password change ends the sessions of the user, so each request signs in again.
+async function sessionCookies(session: Session): Promise<Cookies> {
+  const user = (await db.getUserById(ids[session]))!;
+  const token = await GenerateSessionToken(user, (await db.getUserPasswordHashById(user.id))!.password_hash, 0);
+  return { get: (name: string) => (name === "kener-user" ? token : undefined) } as unknown as Cookies;
+}
+
 async function post(session: Session, action: string, data: Record<string, unknown>) {
   const response = await POST({
     request: new Request("http://localhost/manage/api", { method: "POST", body: JSON.stringify({ action, data }) }),
-    cookies: cookies[session],
+    cookies: await sessionCookies(session),
   } as never);
   return { status: response.status, body: await response.json() };
 }
@@ -134,12 +151,6 @@ async function addUser(name: string, roleIds: string[], is_owner = "NO") {
   const user = (await db.getUserByEmail(email))!;
   for (const roles_id of roleIds) await knex("users_roles").insert({ users_id: user.id, roles_id });
   return user;
-}
-
-async function signIn(session: Session, user: Awaited<ReturnType<typeof addUser>>) {
-  ids[session] = user.id;
-  const token = await GenerateSessionToken(user);
-  cookies[session] = { get: (name: string) => (name === "kener-user" ? token : undefined) } as unknown as Cookies;
 }
 
 const leaked = (body: unknown) => RAW_SECRETS.filter((secret) => JSON.stringify(body).includes(secret));
@@ -203,12 +214,13 @@ describe("dashboard reads mask stored monitor secrets", () => {
     const byTag = Object.fromEntries(monitors.map((m: { tag: string; type_data: string }) => [m.tag, m.type_data]));
     expect(JSON.parse(byTag["secret-api"])).toEqual({
       ...API_TYPE_DATA,
+      url: `https://internal.example.com/${MASK}`,
       headers: [
         { key: "Authorization", value: MASK },
         { key: "Accept", value: "" },
       ],
       body: MASK,
-      proxy: MASK,
+      proxy: `http://proxy.example.com:3128/${MASK}`,
     });
     expect(JSON.parse(byTag["secret-sql"])).toEqual({ ...SQL_TYPE_DATA, connectionString: MASK });
     expect(JSON.parse(byTag["secret-hb"])).toEqual({ ...HEARTBEAT_TYPE_DATA, secretString: MASK });
@@ -284,13 +296,17 @@ describe("dashboard reads mask stored trigger secrets", () => {
       .update({ trigger_meta: JSON.stringify(WEBHOOK_META) });
   });
 
-  it("saves a new URL as given", async () => {
+  it("saves a new URL with new header values as given", async () => {
     const [trigger] = await dashboard("editor", "getTriggers", {});
-    const meta = { ...JSON.parse(trigger.trigger_meta), url: `https://other.example.com/${MASK}` };
+    const meta = {
+      ...JSON.parse(trigger.trigger_meta),
+      url: "https://other.example.com/hook",
+      headers: [{ key: "Authorization", value: "Bearer other" }],
+    };
 
     await dashboard("editor", "createUpdateTrigger", { ...trigger, trigger_meta: JSON.stringify(meta) });
 
-    expect((await storedMeta()).url).toBe(`https://other.example.com/${MASK}`);
+    expect(await storedMeta()).toEqual(meta);
     await knex("triggers")
       .where({ id: triggerId })
       .update({ trigger_meta: JSON.stringify(WEBHOOK_META) });
@@ -372,7 +388,7 @@ describe("user and role changes need the permissions they touch", () => {
     ids.guest = (await addUser("guest", ["guests"])).id;
     await addUser("pending_admin", ["admin"]);
     await addUser("pending_member", ["member"]);
-    await knex("users").where("email", "like", "pending%").update({ password_hash: "", is_active: 0 });
+    await knex("users").where("email", "like", "pending%").update({ password_hash: "" });
     await db.insertOrUpdateSiteData("colors", JSON.stringify({ UP: "#00ff00" }), "object");
     await knex("general_email_templates").insert({ template_id: "invite_user", template_subject: "Invitation" });
     await db.upsertOidcGroupRoleMapping({ oidc_group: "staff", role_id: "member" });
@@ -837,5 +853,316 @@ describe("advanced dashboard changes", () => {
     for (const [key, value] of Object.entries(data)) expect((await db.getSiteDataByKey(key))?.value).toBe(value);
     await dashboard("editor", "updateSubscriptionsConfig", { enable: true });
     expect(JSON.parse((await db.getSiteDataByKey("subscriptionsSettings"))!.value)).toEqual({ enable: true });
+  });
+});
+
+describe("SQL monitors are saved only for PostgreSQL and MySQL", () => {
+  const fields = { status: "INACTIVE", is_hidden: "NO", default_status: "UP", cron: "* * * * *", monitor_type: "SQL" };
+  const typeData = (dbType: unknown) => ({ ...SQL_TYPE_DATA, dbType });
+  const store = (data: Record<string, unknown>) => post("editor", "storeMonitorData", data);
+  const clone = (sourceTag: string, newTag: string) =>
+    post("editor", "cloneMonitor", { sourceTag, newTag, newName: newTag });
+  const v4 = async (handler: unknown, body: Record<string, unknown>, tag?: string) => {
+    const response: Response = await (handler as (event: unknown) => Promise<Response>)({
+      request: new Request("http://localhost/api/v4/monitors", { method: "POST", body: JSON.stringify(body) }),
+      locals: { monitor: tag && (await GetMonitorsParsed({ tag }))[0] },
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const rows = () => knex("monitors").orderBy("id");
+  const rowOf = async (tag: string) => (await knex("monitors").where({ tag }).first()) as Record<string, unknown>;
+
+  beforeEach(async () => {
+    await knex("monitors").where("tag", "like", "sqltype-%").del();
+    await knex("monitors").insert([
+      { ...fields, tag: "sqltype-none", name: "None", monitor_type: "NONE", type_data: "{}" },
+      { ...fields, tag: "sqltype-old", name: "Old", type_data: JSON.stringify(typeData("better-sqlite3")) },
+    ]);
+  });
+
+  it.each([
+    "better-sqlite3",
+    "sqlite3",
+    "mssql",
+    "oracledb",
+    "postgres",
+    "mysql",
+    "PG",
+    null,
+    undefined,
+    ["pg"],
+    { client: "better-sqlite3" },
+  ])("returns 400 and saves nothing for dbType %j", async (dbType) => {
+    const before = await rows();
+    const type_data = typeData(dbType);
+    const { id } = await rowOf("sqltype-none");
+
+    const responses = {
+      create: await store({ ...fields, tag: "sqltype-new", name: "New", type_data: JSON.stringify(type_data) }),
+      update: await store({ ...fields, id, tag: "sqltype-none", name: "New", type_data: JSON.stringify(type_data) }),
+      POST: await v4(v4Monitors.POST, { ...fields, tag: "sqltype-new", name: "New", type_data }),
+      PATCH: await v4(v4Monitor.PATCH, { monitor_type: "SQL", type_data }, "sqltype-none"),
+    };
+
+    for (const [path, { status, body }] of Object.entries(responses)) {
+      expect(status, `${path}: ${JSON.stringify(body)}`).toBe(400);
+    }
+    expect(responses.create.body.error).toBe(SQL_DB_TYPE_RULE);
+    expect(await rows()).toEqual(before);
+  });
+
+  // A dashboard page sends the masked row from getMonitors back; Danger Zone leaves type_data out.
+  const read = async (tag: string) => (await dashboard("editor", "getMonitors", { tag }))[0];
+
+  it.each(["better-sqlite3", "postgres", undefined, null, ["pg"], { client: "better-sqlite3" }])(
+    "pauses, hides and renames a monitor stored with dbType %j, which still does not run",
+    async (dbType) => {
+      await knex("monitors")
+        .where({ tag: "sqltype-old" })
+        .update({ status: "ACTIVE", type_data: JSON.stringify(typeData(dbType)) });
+      const { id, type_data: stored } = await rowOf("sqltype-old");
+      const patch = (body: Record<string, unknown>) => v4(v4Monitor.PATCH, body, "sqltype-old");
+
+      const saves: [string, () => Promise<{ status: number; body: unknown }>, Record<string, unknown>][] = [
+        ["rename", async () => store({ ...(await read("sqltype-old")), name: "Renamed" }), { name: "Renamed" }],
+        ["hide", async () => store({ ...(await read("sqltype-old")), is_hidden: "YES" }), { is_hidden: "YES" }],
+        [
+          "pause without type_data",
+          async () => store({ ...(await read("sqltype-old")), type_data: undefined, status: "INACTIVE" }),
+          { status: "INACTIVE" },
+        ],
+        [
+          "no monitor_type",
+          async () => store({ ...(await read("sqltype-old")), monitor_type: undefined, name: "Again" }),
+          { name: "Again", monitor_type: "SQL" },
+        ],
+        ["PATCH resume", () => patch({ status: "ACTIVE" }), { status: "ACTIVE" }],
+        ["PATCH rename", () => patch({ name: "Patched" }), { name: "Patched" }],
+        [
+          "PATCH masked type_data",
+          async () => patch({ status: "INACTIVE", type_data: JSON.parse((await read("sqltype-old")).type_data) }),
+          { status: "INACTIVE" },
+        ],
+      ];
+      for (const [name, save, changed] of saves) {
+        const { status, body } = await save();
+        expect(status, `${name}: ${JSON.stringify(body)}`).toBe(200);
+        expect(await rowOf("sqltype-old"), name).toMatchObject({ ...changed, type_data: stored });
+      }
+
+      expect(await dashboard("editor", "testMonitor", { monitor_id: id })).toMatchObject({
+        status: "DOWN",
+        error_message: SQL_DB_TYPE_RULE,
+      });
+    },
+  );
+
+  it("returns 400 and saves nothing when a save brings in a refused type", async () => {
+    const type_data = JSON.stringify(typeData("better-sqlite3"));
+    await knex("monitors").where({ tag: "sqltype-none" }).update({ type_data });
+    const before = await rows();
+    const old = await rowOf("sqltype-old");
+    const none = await rowOf("sqltype-none");
+
+    const responses = {
+      clone: await clone("sqltype-old", "sqltype-copy"),
+      "copy without id": await store({ ...old, id: undefined, tag: "sqltype-copy", name: "Copy" }),
+      "another refused type": await store({ ...old, type_data: JSON.stringify(typeData("sqlite3")) }),
+      "no dbType": await store({ ...old, type_data: JSON.stringify(typeData(undefined)) }),
+      "PATCH another refused type": await v4(v4Monitor.PATCH, { type_data: { dbType: "sqlite3" } }, "sqltype-old"),
+      "NONE becomes SQL": await store({ ...none, monitor_type: "SQL" }),
+      "NONE becomes SQL without type_data": await store({ ...none, monitor_type: "SQL", type_data: undefined }),
+      "PATCH NONE becomes SQL": await v4(v4Monitor.PATCH, { monitor_type: "SQL" }, "sqltype-none"),
+    };
+
+    for (const [path, { status, body }] of Object.entries(responses)) {
+      expect(status, `${path}: ${JSON.stringify(body)}`).toBe(400);
+    }
+    expect(await rows()).toEqual(before);
+  });
+
+  it("saves a supported type over a refused one", async () => {
+    const old = await rowOf("sqltype-old");
+
+    expect((await store({ ...old, type_data: JSON.stringify(typeData("pg")) })).status).toBe(200);
+
+    expect(await storedTypeData("sqltype-old")).toEqual(typeData("pg"));
+  });
+
+  it.each(["pg", "mysql2"])("saves dbType %s on every path", async (dbType) => {
+    const type_data = typeData(dbType);
+
+    const created = await store({ ...fields, tag: "sqltype-ui", name: "UI", type_data: JSON.stringify(type_data) });
+    expect(created.status).toBe(200);
+    expect((await clone("sqltype-ui", "sqltype-copy")).status).toBe(200);
+    expect((await v4(v4Monitors.POST, { ...fields, tag: "sqltype-api", name: "API", type_data })).status).toBe(201);
+    const patched = await v4(v4Monitor.PATCH, { monitor_type: "SQL", type_data }, "sqltype-none");
+    expect(patched.status).toBe(200);
+
+    for (const tag of ["sqltype-ui", "sqltype-copy", "sqltype-api", "sqltype-none"]) {
+      expect(await storedTypeData(tag), tag).toEqual(type_data);
+    }
+  });
+});
+
+describe("alert actions check the incident and trigger permissions", () => {
+  const FORBIDDEN = { error: "You do not have permission to perform this action" };
+  const ROLES = {
+    alert_writer: ["alerts.read", "alerts.write"],
+    alert_incident: ["alerts.read", "alerts.write", "incidents.write"],
+    alert_trigger: ["alerts.read", "alerts.write", "triggers.read"],
+  } as const;
+  const ALERT = {
+    monitor_tags: ["secret-api"],
+    alert_for: "STATUS",
+    alert_value: "DOWN",
+    failure_threshold: 1,
+    success_threshold: 1,
+  };
+  let configId: number;
+
+  beforeAll(async () => {
+    for (const [role, permissions] of Object.entries(ROLES) as [keyof typeof ROLES, readonly string[]][]) {
+      await knex("roles").insert({ id: role, role_name: role, readonly: 0, status: "ACTIVE" });
+      await knex("roles_permissions").insert(permissions.map((permissions_id) => ({ roles_id: role, permissions_id })));
+      await signIn(role, await addUser(role, [role]));
+    }
+    configId = (await dashboard("owner", "createMonitorAlertConfig", { ...ALERT, trigger_ids: [triggerId] })).id;
+  });
+
+  /** An incident with one monitor and one comment, so that a delete has linked rows to remove. */
+  async function newIncident(): Promise<number> {
+    const start_date_time = 1700000000;
+    const { incident_id } = await dashboard("owner", "createIncident", { title: "Outage", start_date_time });
+    await dashboard("owner", "addMonitor", { incident_id, monitor_tag: "secret-api", monitor_impact: "DOWN" });
+    await dashboard("owner", "addComment", {
+      incident_id,
+      comment: "Looking",
+      state: "INVESTIGATING",
+      commented_at: start_date_time,
+    });
+    return incident_id;
+  }
+
+  async function newAlert(incident_id: number): Promise<number> {
+    await knex("monitor_alerts_v2").insert({
+      config_id: configId,
+      monitor_tag: "secret-api",
+      incident_id,
+      alert_status: "RESOLVED",
+    });
+    return Number((await knex("monitor_alerts_v2").max("id as id").first())!.id);
+  }
+
+  const rowsOf = async (incidentId: number) => [
+    (await knex("incidents").where({ id: incidentId })).length,
+    (await knex("incident_monitors").where({ incident_id: incidentId })).length,
+    (await knex("incident_comments").where({ incident_id: incidentId })).length,
+  ];
+  const alertRow = (id: number) => knex("monitor_alerts_v2").where({ id }).first();
+
+  it("deletes the alert's own incident and its linked rows, not the incident in the request", async () => {
+    const [own, other] = [await newIncident(), await newIncident()];
+    const id = await newAlert(own);
+
+    await dashboard("alert_incident", "deleteMonitorAlertV2", { id, deleteIncident: true, incident_id: other });
+
+    expect(await alertRow(id)).toBeUndefined();
+    expect(await rowsOf(own)).toEqual([0, 0, 0]);
+    expect(await rowsOf(other)).toEqual([1, 1, 1]);
+  });
+
+  it("deletes the alert whose incident it deletes when the database reads the id loosely", async () => {
+    const own = await newIncident();
+    const id = await newAlert(own);
+    // MySQL finds alert 41 for the id "41abc". This does the same on every engine.
+    const getAlert = db.getMonitorAlertV2ById;
+    const lookup = vi
+      .spyOn(db, "getMonitorAlertV2ById")
+      .mockImplementation((value) => getAlert(parseInt(String(value))));
+
+    const { status } = await post("alert_incident", "deleteMonitorAlertV2", { id: `${id}abc`, deleteIncident: true });
+    lookup.mockRestore();
+
+    expect(status).toBe(200);
+    expect(await rowsOf(own)).toEqual([0, 0, 0]);
+    expect(await alertRow(id)).toBeUndefined();
+  });
+
+  it("deletes no incident for an alert that does not exist", async () => {
+    const other = await newIncident();
+
+    const { status } = await post("alert_incident", "deleteMonitorAlertV2", {
+      id: 999999,
+      deleteIncident: true,
+      incident_id: other,
+    });
+
+    expect(status).toBe(500);
+    expect(await rowsOf(other)).toEqual([1, 1, 1]);
+  });
+
+  it("needs incidents.write to delete the incident too, and deletes nothing without it", async () => {
+    const own = await newIncident();
+    const id = await newAlert(own);
+
+    expect(await post("alert_writer", "deleteMonitorAlertV2", { id, deleteIncident: true, incident_id: own })).toEqual({
+      status: 403,
+      body: FORBIDDEN,
+    });
+    expect(await alertRow(id)).toBeDefined();
+    expect(await rowsOf(own)).toEqual([1, 1, 1]);
+
+    // alerts.write alone still deletes the alert
+    await dashboard("alert_writer", "deleteMonitorAlertV2", { id, deleteIncident: false });
+    expect(await alertRow(id)).toBeUndefined();
+    expect(await rowsOf(own)).toEqual([1, 1, 1]);
+  });
+
+  it("keeps the other alerts of a shared incident and unlinks them", async () => {
+    const shared = await newIncident();
+    const [first, second] = [await newAlert(shared), await newAlert(shared)];
+
+    await dashboard("alert_incident", "deleteMonitorAlertV2", { id: first, deleteIncident: true });
+
+    expect(await rowsOf(shared)).toEqual([0, 0, 0]);
+    expect(await alertRow(first)).toBeUndefined();
+    expect((await alertRow(second)).incident_id).toBeNull();
+  });
+
+  it("deletes the alert when its incident is already gone", async () => {
+    const [gone, other] = [await newIncident(), await newIncident()];
+    const id = await newAlert(gone);
+    await knex("incidents").where({ id: gone }).del();
+
+    await dashboard("alert_incident", "deleteMonitorAlertV2", { id, deleteIncident: true, incident_id: other });
+
+    expect(await alertRow(id)).toBeUndefined();
+    expect(await rowsOf(other)).toEqual([1, 1, 1]);
+  });
+
+  it("gives a caller without triggers.read only the id and name of each trigger", async () => {
+    const reads = async (session: Session) => {
+      const created = await dashboard(session, "createMonitorAlertConfig", { ...ALERT, trigger_ids: [triggerId] });
+      const { id } = created;
+      const byTag = await dashboard(session, "getMonitorAlertConfigsByMonitorTag", { monitor_tag: "secret-api" });
+      const { configs } = await dashboard(session, "getAlertConfigsPaginated", { limit: 100 });
+      return {
+        create: created,
+        update: await dashboard(session, "updateMonitorAlertConfig", { id, trigger_ids: [triggerId] }),
+        get: await dashboard(session, "getMonitorAlertConfig", { id }),
+        getById: await dashboard(session, "getMonitorAlertConfigById", { id }),
+        byTag: byTag.find((c: { id: number }) => c.id === id),
+        paginated: configs.find((c: { id: number }) => c.id === id),
+      };
+    };
+
+    for (const [action, config] of Object.entries(await reads("alert_writer"))) {
+      expect(config.triggers, action).toEqual([{ id: triggerId, name: "hook" }]);
+    }
+    for (const [action, config] of Object.entries(await reads("alert_trigger"))) {
+      expect(config.triggers[0], action).toMatchObject({ id: triggerId, name: "hook", trigger_type: "webhook" });
+      expect(leaked(config), action).toEqual([]);
+    }
   });
 });
