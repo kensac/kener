@@ -146,3 +146,54 @@ describe("group pages with hidden members", () => {
     },
   );
 });
+
+describe("the latest value of a monitor with a value display", () => {
+  const latest = async (tag: string, value_display: unknown, latency: number | null) => {
+    await db.insertMonitor({
+      tag,
+      name: tag,
+      status: "ACTIVE",
+      is_hidden: "NO",
+      monitor_type: "NONE",
+      type_data: null,
+      monitor_settings_json: JSON.stringify({ value_display }),
+    });
+    const timestamp = Math.floor(Date.now() / 60_000) * 60 - 60;
+    await knex("monitoring_data").insert({ monitor_tag: tag, timestamp, status: "UP", latency, type: "realtime" });
+    return ((await loadGroup(false, tag)) as unknown as { monitorLastLatency: string }).monitorLastLatency;
+  };
+
+  it.each([
+    ["a reading of 0 with a unit", { unit: "items" }, 0, "0 items"],
+    ["a negative reading with a unit", { unit: "°C" }, -4.5, "-4.5 °C"],
+    ["a reading of 0 without a unit", null, 0, ""],
+    ["no reading", { unit: "items" }, null, ""],
+  ])("shows %s as expected", async (name, display, latency, text) => {
+    expect(await latest(name.replace(/\W+/g, "-"), display, latency)).toBe(text);
+  });
+
+  it("shows the unit and sends only the display fields", async () => {
+    await db.insertMonitor({
+      tag: "queue",
+      name: "queue",
+      status: "ACTIVE",
+      is_hidden: "NO",
+      monitor_type: "NONE",
+      type_data: null,
+      monitor_settings_json: JSON.stringify({ value_display: { unit: "items", note: "private" } }),
+    });
+    const timestamp = Math.floor(Date.now() / 60_000) * 60 - 60;
+    await knex("monitoring_data").insert({
+      monitor_tag: "queue",
+      timestamp,
+      status: "UP",
+      latency: 42,
+      type: "realtime",
+    });
+
+    expect(await loadGroup(false, "queue")).toMatchObject({
+      monitorLastLatency: "42 items",
+      monitorValueDisplay: { unit: "items" },
+    });
+  });
+});

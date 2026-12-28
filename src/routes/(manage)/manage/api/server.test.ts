@@ -18,6 +18,10 @@ vi.mock("$lib/server/db/db", async () => {
 });
 vi.mock("$lib/server/notification/email_notification", () => ({ default: vi.fn() }));
 vi.mock("$lib/server/queues/alertingQueue", () => ({ default: { push: vi.fn() } }));
+const { discovery } = vi.hoisted(() => ({
+  discovery: vi.fn(async () => ({ serverMetadata: () => ({ issuer: "https://idp.example.com" }) })),
+}));
+vi.mock("openid-client", async (importOriginal) => ({ ...(await importOriginal<object>()), discovery }));
 const { listContainers } = vi.hoisted(() => ({ listContainers: vi.fn(async () => ({ data: [] })) }));
 vi.mock("$lib/server/docker", async (importOriginal) => ({ ...(await importOriginal<object>()), listContainers }));
 
@@ -843,6 +847,23 @@ describe("advanced dashboard changes", () => {
     expect((await db.getEmailTemplateById(templateId))?.template_subject).toBe("Subscription news");
   });
 
+  it("tests an OpenID Connect connection only for a user who can save the settings", async () => {
+    const roleId = "settings_writer";
+    await knex("roles").insert({ id: roleId, role_name: "Settings writer", readonly: 0, status: "ACTIVE" });
+    await signIn("advanced", await addUser("settings-writer", [roleId]));
+    await dashboard("admin", "updateRolePermissions", { roleId, permissionIds: ["settings.read", "settings.write"] });
+    const data = { settings: { issuer_url: "https://idp.example.com", client_id: "kener", client_secret: "secret" } };
+    discovery.mockClear();
+
+    for (const session of ["editor", "advanced"] as const) {
+      expect((await post(session, "testOidcConnection", data)).status, session).toBe(403);
+    }
+    expect(discovery).not.toHaveBeenCalled();
+
+    expect(await dashboard("admin", "testOidcConnection", data)).toMatchObject({ success: true });
+    expect(discovery).toHaveBeenCalledOnce();
+  });
+
   it("keeps ordinary settings editable", async () => {
     const data = {
       siteName: "A new name",
@@ -1143,12 +1164,10 @@ describe("alert actions check the incident and trigger permissions", () => {
 
   it("gives a caller without triggers.read only the id and name of each trigger", async () => {
     const reads = async (session: Session) => {
-      const created = await dashboard(session, "createMonitorAlertConfig", { ...ALERT, trigger_ids: [triggerId] });
-      const { id } = created;
+      const { id } = await dashboard("owner", "createMonitorAlertConfig", { ...ALERT, trigger_ids: [triggerId] });
       const byTag = await dashboard(session, "getMonitorAlertConfigsByMonitorTag", { monitor_tag: "secret-api" });
       const { configs } = await dashboard(session, "getAlertConfigsPaginated", { limit: 100 });
       return {
-        create: created,
         update: await dashboard(session, "updateMonitorAlertConfig", { id, trigger_ids: [triggerId] }),
         get: await dashboard(session, "getMonitorAlertConfig", { id }),
         getById: await dashboard(session, "getMonitorAlertConfigById", { id }),
@@ -1164,5 +1183,99 @@ describe("alert actions check the incident and trigger permissions", () => {
       expect(config.triggers[0], action).toMatchObject({ id: triggerId, name: "hook", trigger_type: "webhook" });
       expect(leaked(config), action).toEqual([]);
     }
+  });
+
+  describe("linking a trigger", () => {
+    const REFUSED = {
+      status: 403,
+      body: { error: "You do not have permission to link another trigger to an alert. It needs triggers.read." },
+    };
+    let otherId: number;
+
+    beforeAll(async () => {
+      await knex("triggers").insert({ name: "other", trigger_type: "webhook", trigger_status: "ACTIVE" });
+      otherId = (await knex("triggers").where({ name: "other" }).first("id")).id;
+    });
+
+    const stored = async () => [
+      await knex("monitor_alerts_config").orderBy("id"),
+      await knex("monitor_alerts_config_monitors").orderBy(["monitor_alerts_id", "monitor_tag"]),
+      await knex("monitor_alerts_config_triggers").orderBy(["monitor_alerts_id", "trigger_id"]),
+    ];
+    const linked = async (id: number) =>
+      (await knex("monitor_alerts_config_triggers").where({ monitor_alerts_id: id })).map((r) => r.trigger_id);
+    const newConfig = async () =>
+      (await dashboard("owner", "createMonitorAlertConfig", { ...ALERT, trigger_ids: [triggerId] })).id as number;
+
+    it("refuses a create with a trigger without triggers.read", async () => {
+      const before = await stored();
+
+      expect(await post("alert_writer", "createMonitorAlertConfig", { ...ALERT, trigger_ids: [triggerId] })).toEqual(
+        REFUSED,
+      );
+      expect(await stored()).toEqual(before);
+    });
+
+    it.each([
+      ["another trigger", () => [otherId]],
+      ["a linked and another trigger", () => [triggerId, otherId]],
+      ["the linked id as text", () => [String(triggerId)]],
+      ["an unknown id", () => [999999]],
+      ["a value that is not a list", () => String(triggerId)],
+    ])("refuses an update with %s without triggers.read", async (_, trigger_ids) => {
+      const id = await newConfig();
+      const before = await stored();
+
+      const data = { id, severity: "CRITICAL", trigger_ids: trigger_ids() };
+      expect(await post("alert_writer", "updateMonitorAlertConfig", data)).toEqual(REFUSED);
+      expect(await stored()).toEqual(before);
+    });
+
+    it("keeps and removes a linked trigger without triggers.read", async () => {
+      const id = await newConfig();
+      const save = (data: object) => dashboard("alert_writer", "updateMonitorAlertConfig", { id, ...data });
+
+      await save({ severity: "CRITICAL" });
+      expect(await linked(id)).toEqual([triggerId]);
+      await save({ trigger_ids: [triggerId] });
+      expect(await linked(id)).toEqual([triggerId]);
+      await save({ trigger_ids: [] });
+      expect(await linked(id)).toEqual([]);
+      await dashboard("alert_writer", "createMonitorAlertConfig", { ...ALERT, trigger_ids: [] });
+    });
+
+    it("links any trigger with triggers.read", async () => {
+      const { id } = await dashboard("alert_trigger", "createMonitorAlertConfig", {
+        ...ALERT,
+        trigger_ids: [triggerId],
+      });
+      await dashboard("alert_trigger", "updateMonitorAlertConfig", { id, trigger_ids: [otherId] });
+
+      expect(await linked(id)).toEqual([otherId]);
+    });
+  });
+});
+
+describe("testMonitor value display", () => {
+  const test = async (tag: string, monitor_type: string) => {
+    await knex("monitors").insert({
+      tag,
+      name: tag,
+      status: "INACTIVE",
+      monitor_type,
+      // A refused dbType fails the check without a network call
+      type_data: JSON.stringify({ ...SQL_TYPE_DATA, dbType: "better-sqlite3" }),
+      monitor_settings_json: JSON.stringify({ value_display: { unit: "rows" } }),
+    });
+    const { id } = await knex("monitors").where({ tag }).first("id");
+    return dashboard("editor", "testMonitor", { monitor_id: id });
+  };
+
+  it("sends the display of the saved configuration with the result", async () => {
+    expect(await test("display-sql", "SQL")).toMatchObject({ status: "DOWN", display: { unit: "rows" } });
+  });
+
+  it("keeps a null result for a type that runs no check", async () => {
+    expect(await test("display-unknown", "UNKNOWN")).toBeNull();
   });
 });

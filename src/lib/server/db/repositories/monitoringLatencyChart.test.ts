@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import Knex from "knex";
 import type { Knex as KnexType } from "knex";
+import { IsReading } from "$lib/clientTools";
+import type { MonitorValueDisplay } from "$lib/server/types/db";
 import { MonitoringRepository } from "./monitoring.js";
 
 // The latency chart aggregates in SQL (getLatencyByInterval) instead of fetching every raw
@@ -19,19 +21,26 @@ const RANGES = [
 let knex: KnexType;
 let repo: MonitoringRepository;
 
-/** The aggregation the route used before, unchanged. */
-function previous(rawData: Array<{ timestamp: number; latency: number | null }>, startTimestamp: number, now: number, intervalSeconds: number) {
+/** The upstream route's in-app aggregation (v4.3.11). A value with a unit counts 0 and less, and keeps its fraction. */
+function previous(
+  rawData: Array<{ timestamp: number; latency: number | null }>,
+  startTimestamp: number,
+  now: number,
+  intervalSeconds: number,
+  display: MonitorValueDisplay | null,
+) {
   const out = [];
   let bucketStart = startTimestamp;
   while (bucketStart < now) {
     const bucketEnd = bucketStart + intervalSeconds;
     const bucketData = rawData.filter((d) => d.timestamp >= bucketStart && d.timestamp < bucketEnd);
-    const valid = bucketData.filter((d) => d.latency !== null && d.latency !== undefined && d.latency > 0).map((d) => d.latency as number);
+    const valid = bucketData.map((d) => d.latency).filter((latency) => IsReading(latency, display));
     let avgLatency: number | null = null;
     let minLatency: number | null = null;
     let maxLatency: number | null = null;
     if (valid.length > 0) {
-      avgLatency = Math.round(valid.reduce((sum, l) => sum + l, 0) / valid.length);
+      const mean = valid.reduce((sum, l) => sum + l, 0) / valid.length;
+      avgLatency = display?.unit === undefined ? Math.round(mean) : mean;
       minLatency = Math.min(...valid);
       maxLatency = Math.max(...valid);
     }
@@ -42,14 +51,22 @@ function previous(rawData: Array<{ timestamp: number; latency: number | null }>,
 }
 
 /** What the route now builds from getLatencyByInterval. */
-async function current(tag: string, startTimestamp: number, now: number, intervalSeconds: number) {
-  const byInterval = new Map((await repo.getLatencyByInterval(tag, startTimestamp, now, intervalSeconds)).map((r) => [r.idx, r]));
+async function current(
+  tag: string,
+  startTimestamp: number,
+  now: number,
+  intervalSeconds: number,
+  display: MonitorValueDisplay | null,
+) {
+  const isTime = display?.unit === undefined;
+  const rows = await repo.getLatencyByInterval(tag, startTimestamp, now, intervalSeconds, isTime);
+  const byInterval = new Map(rows.map((r) => [r.idx, r]));
   const out = [];
   for (let idx = 0, bucketStart = startTimestamp; bucketStart < now; idx++, bucketStart += intervalSeconds) {
     const row = byInterval.get(idx);
     out.push({
       timestamp: bucketStart + Math.floor(intervalSeconds / 2),
-      avgLatency: row ? Math.round(row.avgLatency) : null,
+      avgLatency: row ? (isTime ? Math.round(row.avgLatency) : row.avgLatency) : null,
       minLatency: row ? row.minLatency : null,
       maxLatency: row ? row.maxLatency : null,
     });
@@ -87,12 +104,27 @@ describe("latency chart aggregation", () => {
     it(`matches the previous in-app aggregation over ${r.minutes} minutes`, async () => {
       const start = NOW - r.minutes * 60;
       const raw = await repo.getMonitoringData("m", start, NOW);
-      const want = previous(raw as never, start, NOW, r.avgInterval * 60);
-      const got = await current("m", start, NOW, r.avgInterval * 60);
+      const want = previous(raw as never, start, NOW, r.avgInterval * 60, null);
+      const got = await current("m", start, NOW, r.avgInterval * 60, null);
       expect(got).toEqual(want);
       // The gap (5000-9000 minutes back) leaves whole intervals empty only in the 7 and 30 day ranges.
       // (At 1 minute intervals a single null or zero sample already leaves one empty.)
       if (r.avgInterval > 1) expect(got.some((p) => p.avgLatency === null)).toBe(r.minutes >= 10080);
+    });
+
+    it(`counts zero and negative values with a unit over ${r.minutes} minutes`, async () => {
+      const start = NOW - r.minutes * 60;
+      const display = { unit: "°C" };
+      const raw = await repo.getMonitoringData("m", start, NOW);
+      const want = previous(raw as never, start, NOW, r.avgInterval * 60, display);
+      const got = await current("m", start, NOW, r.avgInterval * 60, display);
+      expect(got.length).toBe(want.length);
+      for (const [i, point] of got.entries()) {
+        expect({ ...point, avgLatency: null }).toEqual({ ...want[i], avgLatency: null });
+        if (want[i].avgLatency === null) expect(point.avgLatency).toBeNull();
+        else expect(point.avgLatency).toBeCloseTo(want[i].avgLatency as number, 6);
+      }
+      expect(got.some((p) => p.minLatency === -5)).toBe(true);
     });
   }
 });

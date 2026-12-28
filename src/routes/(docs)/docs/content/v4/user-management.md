@@ -30,7 +30,7 @@ Every dashboard user sees stored monitor and trigger secrets as `********`. A mo
 Only `admin` has `advanced.write` by default. To let a trusted teammate make these changes, add `advanced.write` to a custom role in **Manage → Roles → Permissions**. The teammate also needs the matching write permission.
 
 > [!IMPORTANT]
-> Upgrades do not grant `advanced.write` to existing custom roles, even those that previously held every permission. Ask an admin to grant it before relying on those roles to create or reactivate API keys, change OpenID Connect settings or group mappings, or set another user's password. These actions [require every permission](#limits-on-user-and-role-changes).
+> Upgrades do not grant `advanced.write` to existing custom roles, even those that previously held every permission. Ask an admin to grant it before relying on those roles to create or reactivate API keys, change OpenID Connect settings or group mappings, test an OpenID Connect connection, or set another user's password. These actions [require every permission](#limits-on-user-and-role-changes).
 
 | To change                                                                      | Required alongside `advanced.write` |
 | ------------------------------------------------------------------------------ | ----------------------------------- |
@@ -110,7 +110,7 @@ The permissions you hold limit which users and roles you can change:
 - To change a user's roles on the Users page, remove a user from a role, change a user's account status, or resend an invitation, you must hold every permission that user's roles hold, inactive roles included.
 - To change a role's permissions or status, or to delete it, you must hold every permission the role holds.
 - To migrate users while deleting a role, you must also hold `roles.assign_users` and every permission the target role holds.
-- To set another user's password, change OpenID Connect settings or group mappings, create an API key, or turn an API key back on, you must hold every permission. In practice, only admins can.
+- To set another user's password, change OpenID Connect settings or group mappings, test an OpenID Connect connection, create an API key, or turn an API key back on, you must hold every permission. In practice, only admins can.
 
 For example, a custom role needs `users.write` and every `.read` permission to invite or deactivate a `member`.
 
@@ -153,7 +153,7 @@ If the link is invalid, expired, or already used, or the user is deactivated, th
 ## Password changes and resets {#password-changes-and-resets}
 
 - Every password change signs the user out in all browsers, whether the user, an admin, or a reset link made it. A user who changes their own password from the account menu stays signed in in that browser.
-- A password reset link works once, within one hour. Any password change stops older reset links.
+- A password reset link works once, within one hour. A password change, a deactivation, or **Log out everywhere** stops older reset links.
 - An [OpenID Connect](/docs/v4/oidc) user has no password in Kener, so nobody can set one for that account.
 - **Forgot Password** sends a link only to an active user who signs in with a password. It sends nothing to a deactivated user, an [OpenID Connect](/docs/v4/oidc) user, or a user with a pending invitation, and the page does not say which case applies.
 
@@ -171,7 +171,7 @@ API keys are not sessions, so **Log out everywhere** does not change them.
 ## Common tasks {#common-tasks}
 
 - **Change user roles**: open user settings sheet, toggle roles, and click **Update Roles**. Users can be assigned multiple roles simultaneously.
-- **Deactivate user**: toggle account inactive in user settings sheet. Existing sessions and a pending invitation stop working. If you activate the user again, the user must sign in again.
+- **Deactivate user**: toggle account inactive in user settings sheet. Existing sessions and a pending invitation stop working. If you activate the user again, the user must sign in again. A password reset link sent before the deactivation does not work, so request a new one.
 - **Re-invite user**: resend invitation if user has not set password yet. Activate a deactivated user first.
 
 ## UI behavior notes {#ui-behavior-notes}

@@ -4,6 +4,7 @@ import Service, { type MonitorWithType } from "$lib/server/services/service.js";
 import { format } from "date-fns";
 import db from "$lib/server/db/db";
 import GC, { isMonitoringStatus } from "$lib/global-constants.js";
+import { ResolveMonitorValueDisplay } from "$lib/clientTools";
 import type { MonitoringStatus } from "$lib/types/status.js";
 import {
   CreateUpdateMonitor,
@@ -56,6 +57,7 @@ import {
   MaskMonitorRecordSecrets,
   MaskTriggerSecrets,
   AlertConfigForCaller,
+  RequireTriggerLinkPermission,
   GetMonitoringDataPaginated,
 } from "$lib/server/controllers/controller.js";
 
@@ -421,7 +423,11 @@ export async function POST({ request, cookies }) {
         cron: monitor.cron ? monitor.cron : undefined,
       };
       const serviceClient = new Service(monitorReducedType);
-      resp = await serviceClient.execute();
+      // The test runs the saved configuration, so its value display comes from there, not from the form
+      const display = ResolveMonitorValueDisplay(monitor.monitor_settings_json);
+      // A type with no check returns null, which must stay null
+      const result = await serviceClient.execute();
+      resp = result && { ...result, display };
     } else if (action == "uploadImage") {
       resp = await uploadImage({ maxWidth: 256, maxHeight: 256, ...data });
     } else if (action == "deleteImage") {
@@ -503,8 +509,10 @@ export async function POST({ request, cookies }) {
     }
     // ============ Monitor Alert Config Actions ============
     else if (action == "createMonitorAlertConfig") {
+      await RequireTriggerLinkPermission(userPermissions, data.trigger_ids);
       resp = AlertConfigForCaller(await CreateMonitorAlertConfig(data), userPermissions);
     } else if (action == "updateMonitorAlertConfig") {
+      await RequireTriggerLinkPermission(userPermissions, data.trigger_ids, data.id);
       resp = AlertConfigForCaller(await UpdateMonitorAlertConfig(data), userPermissions);
     } else if (action == "getMonitorAlertConfig" || action == "getMonitorAlertConfigById") {
       const config = await GetMonitorAlertConfigById(data.id);
@@ -752,6 +760,8 @@ export async function POST({ request, cookies }) {
       await db.deleteOidcGroupRoleMapping(mappingId);
       resp = { success: true };
     } else if (action == "testOidcConnection") {
+      // The test sends the settings to the sign-in server, so it asks for what saving them asks for.
+      requireSiteAccess(caller, action, "oidcSettings");
       resp = await TestOidcConnection(data.settings);
     } else if (action == "getOidcSettingsMasked") {
       resp = MaskSiteDataSecret("oidcSettings", await GetSiteDataByKey("oidcSettings"));
