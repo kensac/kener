@@ -110,17 +110,20 @@ export class MonitoringRepository extends BaseRepository {
   }
 
   /**
-   * Latency per fixed interval over [start, end), counting only positive latencies, for the
-   * latency chart. Aggregated in SQL so it reads the (monitor_tag, timestamp, status, latency)
-   * covering index alone, instead of fetching every raw row into the app: a 30 day chart is
-   * 43,200 rows, each a random table read when cold. Returns only intervals that have samples,
-   * keyed by interval index from `start`; the average is unrounded.
+   * Latency per fixed interval over [start, end), for the latency chart. A check without a reading
+   * (NULL) never counts. With `positiveOnly` a value of 0 or less does not count either; without it,
+   * for a monitor whose value has a unit, every number is a reading (IsReading in clientTools.ts).
+   * Aggregated in SQL so it reads the (monitor_tag, timestamp, status, latency) covering index
+   * alone, instead of fetching every raw row into the app: a 30 day chart is 43,200 rows, each a
+   * random table read when cold. Returns only intervals that have readings, keyed by interval
+   * index from `start`; the average is unrounded.
    */
   async getLatencyByInterval(
     monitor_tag: string,
     start: number,
     end: number,
     intervalSeconds: number,
+    positiveOnly: boolean,
   ): Promise<Array<{ idx: number; avgLatency: number; minLatency: number; maxLatency: number }>> {
     const client = (this.knex.client as any).config.client;
     const isSQLite = client === "better-sqlite3" || client === "sqlite3";
@@ -128,7 +131,7 @@ export class MonitoringRepository extends BaseRepository {
     const result = await this.knex.raw(
       `SELECT ${idxExpr} AS idx, AVG(latency) AS avg_latency, MIN(latency) AS min_latency, MAX(latency) AS max_latency
        FROM monitoring_data
-       WHERE monitor_tag = ? AND timestamp >= ? AND timestamp < ? AND latency > 0
+       WHERE monitor_tag = ? AND timestamp >= ? AND timestamp < ? AND ${positiveOnly ? "latency > 0" : "latency IS NOT NULL"}
        GROUP BY idx
        ORDER BY idx ASC`,
       [start, intervalSeconds, monitor_tag, start, end],
@@ -414,7 +417,8 @@ export class MonitoringRepository extends BaseRepository {
       })
       .select(
         this.knex.raw(
-          "CASE WHEN COUNT(*) <= SUM(CASE WHEN latency > ? THEN 1 ELSE 0 END) THEN 1 ELSE 0 END as is_affected",
+          // A check without a reading counts as 0 here, as it did when it was stored as 0.
+          "CASE WHEN COUNT(*) <= SUM(CASE WHEN COALESCE(latency, 0) > ? THEN 1 ELSE 0 END) THEN 1 ELSE 0 END as is_affected",
           [latencyThreshold],
         ),
       )
@@ -436,7 +440,7 @@ export class MonitoringRepository extends BaseRepository {
       })
       .select(
         this.knex.raw(
-          "CASE WHEN COUNT(*) <= SUM(CASE WHEN latency < ? THEN 1 ELSE 0 END) THEN 1 ELSE 0 END as is_recovered",
+          "CASE WHEN COUNT(*) <= SUM(CASE WHEN COALESCE(latency, 0) < ? THEN 1 ELSE 0 END) THEN 1 ELSE 0 END as is_recovered",
           [latencyThreshold],
         ),
       )
@@ -704,7 +708,7 @@ export class MonitoringRepository extends BaseRepository {
       .where({ monitor_tag, timestamp: after })
       .first()
       .forUpdate();
-    const latency = written?.latency ?? 0;
+    const latency = written?.latency ?? null;
     const nextWrite = await trx("monitoring_data")
       .select("timestamp")
       .where("monitor_tag", monitor_tag)
@@ -727,8 +731,12 @@ export class MonitoringRepository extends BaseRepository {
         stale
           .where("type", "<>", GC.MANUAL)
           .orWhere("status", "<>", status)
-          .orWhere("latency", "<>", latency)
-          .orWhereNull("latency"),
+          // NULL compares with nothing: find the rows that differ from the written value in either direction.
+          .orWhere((differs) =>
+            latency === null
+              ? differs.whereNotNull("latency")
+              : differs.where("latency", "<>", latency).orWhereNull("latency"),
+          ),
       );
     }
     await query.update({ status, latency, type: GC.MANUAL, raw_status: status, error_message: null });

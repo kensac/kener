@@ -4,6 +4,7 @@ import { CanSeeHiddenMonitors, GetLoggedInSession } from "$lib/server/controller
 import db from "$lib/server/db/db";
 import { GetMinuteStartNowTimestampUTC } from "$lib/server/tool";
 import GC from "$lib/global-constants";
+import { ResolveMonitorValueDisplay } from "$lib/clientTools";
 
 /**
  * Time range definitions with aggregation intervals
@@ -57,10 +58,14 @@ export default async function get(req: APIServerRequest): Promise<Response> {
   const now = GetMinuteStartNowTimestampUTC();
   const startTimestamp = now - rangeConfig.minutes * 60;
 
+  const display = ResolveMonitorValueDisplay(monitor.monitor_settings_json);
+  const isTime = display?.unit === undefined;
+
   const intervalSeconds = rangeConfig.avgInterval * 60;
-  // Aggregated in the database: one row per interval with samples, instead of every raw row.
+  // Aggregated in the database: one row per interval with readings, instead of every raw row.
+  // isTime picks the same rows as IsReading: a time counts above 0 only, a value with a unit always counts.
   const byInterval = new Map(
-    (await db.getLatencyByInterval(monitor.tag, startTimestamp, now, intervalSeconds)).map((r) => [r.idx, r]),
+    (await db.getLatencyByInterval(monitor.tag, startTimestamp, now, intervalSeconds, isTime)).map((r) => [r.idx, r]),
   );
 
   const aggregatedData: {
@@ -72,9 +77,11 @@ export default async function get(req: APIServerRequest): Promise<Response> {
 
   for (let idx = 0, bucketStart = startTimestamp; bucketStart < now; idx++, bucketStart += intervalSeconds) {
     const row = byInterval.get(idx);
+    // A time is in whole milliseconds. A value with a unit keeps its fraction.
+    const avgLatency = row ? (isTime ? Math.round(row.avgLatency) : row.avgLatency) : null;
     aggregatedData.push({
       timestamp: bucketStart + Math.floor(intervalSeconds / 2), // Use middle of bucket as timestamp
-      avgLatency: row ? Math.round(row.avgLatency) : null,
+      avgLatency,
       minLatency: row ? row.minLatency : null,
       maxLatency: row ? row.maxLatency : null,
     });

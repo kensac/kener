@@ -2,7 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Knex from "knex";
 import type { Knex as KnexType } from "knex";
 import { MonitoringRepository } from "./monitoring.js";
-import { rebuildAllBucketsForTag, ROLLUP_BACKFILL_STATE_KEY, windowFitsBuckets } from "./monitoringBuckets.js";
+import {
+  bucketStart,
+  rebuildAllBucketsForTag,
+  ROLLUP_BACKFILL_STATE_KEY,
+  verifyBucketsForTag,
+  windowFitsBuckets,
+} from "./monitoringBuckets.js";
+import { UptimeCalculator } from "$lib/server/tool";
 
 // The status page bars read monitoring_data_bucket once the backfill is done.
 // Every test here asks the same question of the raw path and the rollup path and
@@ -71,7 +78,11 @@ async function seed() {
 
 async function markBackfill(done: boolean) {
   await knex("site_data")
-    .insert({ key: ROLLUP_BACKFILL_STATE_KEY, value: JSON.stringify({ done, completedTags: done ? TAGS : [] }), data_type: "object" })
+    .insert({
+      key: ROLLUP_BACKFILL_STATE_KEY,
+      value: JSON.stringify({ done, completedTags: done ? TAGS : [] }),
+      data_type: "object",
+    })
     .onConflict("key")
     .merge();
 }
@@ -137,7 +148,11 @@ describe("bars from the rollup", () => {
   it("reads the rollup once the backfill is done", async () => {
     await markBackfill(true);
     // Corrupt one bucket: only the rollup path can see it.
-    await knex("monitoring_data_bucket").where({ monitor_tag: "alpha" }).orderBy("bucket_ts").limit(1).update({ count_of_up: 99999 });
+    await knex("monitoring_data_bucket")
+      .where({ monitor_tag: "alpha" })
+      .orderBy("bucket_ts")
+      .limit(1)
+      .update({ count_of_up: 99999 });
     const rows = await repo.getStatusCountsByIntervalGroupedByMonitor(["alpha"], T0 - DAY, DAY, 4);
     expect(rows[0].countOfUp).toBeGreaterThan(99999);
   });
@@ -174,10 +189,140 @@ describe("bars from the rollup", () => {
     await markBackfill(true);
     const start = T0 - DAY;
     const before = await repo.getStatusCountsByIntervalGroupedByMonitor(["gamma"], start, DAY, 5);
-    await repo.insertMonitoringData({ monitor_tag: "gamma", timestamp: T0 + 3 * DAY, status: "DOWN", latency: 10, type: "REALTIME" } as never);
+    await repo.insertMonitoringData({
+      monitor_tag: "gamma",
+      timestamp: T0 + 3 * DAY,
+      status: "DOWN",
+      latency: 10,
+      type: "REALTIME",
+    } as never);
     const after = await repo.getStatusCountsByIntervalGroupedByMonitor(["gamma"], start, DAY, 5);
     const want = await raw(() => repo.getStatusCountsByIntervalGroupedByMonitor(["gamma"], start, DAY, 5));
     expect(round(after)).toEqual(round(want));
     expect(after.reduce((a, r) => a + r.countOfDown, 0)).toBe(before.reduce((a, r) => a + r.countOfDown, 0) + 1);
+  });
+});
+
+// Upstream v4.3.9 stores NULL for a check without a reading, apart from a reading of 0.
+describe("no reading and a real zero in the rollup", () => {
+  const START = T0 + 10 * DAY; // no seeded rows
+  const write = (minute: number, latency: number | null, status = latency === null ? "DOWN" : "UP") =>
+    repo.insertMonitoringData({
+      monitor_tag: "alpha",
+      timestamp: START + minute * 60,
+      status,
+      latency,
+      type: "REALTIME",
+    });
+  const bucket = (minute: number) =>
+    knex("monitoring_data_bucket")
+      .where({ monitor_tag: "alpha", bucket_ts: bucketStart(START + minute * 60) })
+      .first();
+
+  /** The day from the rollup, after checking that the raw rows give the same, on both read paths. */
+  const day = async () => {
+    const [got] = await repo.getStatusCountsByInterval("alpha", START, DAY, 1);
+    const [want] = await raw(() => repo.getStatusCountsByInterval("alpha", START, DAY, 1));
+    const [grouped] = await repo.getStatusCountsByIntervalGroupedByMonitor(["alpha"], START, DAY, 1);
+    expect(got).toEqual(want);
+    expect(grouped).toEqual({ monitor_tag: "alpha", ...got });
+    return got;
+  };
+  const views = async (unit?: string) => {
+    const display = unit === undefined ? null : { unit };
+    const { avgLatency, minLatency, maxLatency } = UptimeCalculator([await day()], undefined, undefined, display);
+    return { avgLatency, minLatency, maxLatency };
+  };
+
+  beforeEach(async () => {
+    await markBackfill(true);
+    expect(await repo.getStatusCountsByInterval("alpha", START, DAY, 1)).toEqual([]);
+  });
+
+  it("leaves a check without a reading out of the average, min, max and count", async () => {
+    // Three buckets: readings with a gap, only checks without a reading, and one reading.
+    await write(0, 10);
+    await write(1, null);
+    await write(2, 20);
+    await write(15, null);
+    await write(16, null);
+    await write(30, 60);
+    expect(await day()).toMatchObject({
+      avgLatency: 30,
+      minLatency: 10,
+      maxLatency: 60,
+      latencyCount: 3,
+      countOfDown: 3,
+    });
+  });
+
+  it("counts a real zero in the average, min, max and count", async () => {
+    await write(0, 0);
+    await write(1, 10);
+    await write(2, null);
+    await write(15, 0);
+    await write(30, null);
+    expect(await day()).toMatchObject({ avgLatency: 10 / 3, minLatency: 0, maxLatency: 10, latencyCount: 3 });
+    expect(await views("°C")).toEqual({ avgLatency: "3.33 °C", minLatency: "0 °C", maxLatency: "10 °C" });
+  });
+
+  it("keeps a bucket of zeros apart from a bucket without readings", async () => {
+    await write(0, null);
+    expect(await bucket(0)).toMatchObject({ latency_sum: 0, latency_count: 0, max_latency: null, min_latency: null });
+    expect((await day()).latencyCount).toBe(0);
+    expect(await views("°C")).toEqual({ avgLatency: "", minLatency: "", maxLatency: "" });
+
+    await write(15, 0);
+    expect(await bucket(15)).toMatchObject({ latency_sum: 0, latency_count: 1, max_latency: 0, min_latency: 0 });
+    expect((await day()).latencyCount).toBe(1);
+    expect(await views("°C")).toEqual({ avgLatency: "0 °C", minLatency: "0 °C", maxLatency: "0 °C" });
+    // Without a unit the value is a time, and 0 stays hidden.
+    expect(await views()).toEqual({ avgLatency: "", minLatency: "", maxLatency: "" });
+  });
+
+  it("keeps the maximum of negative values apart from a bucket without readings", async () => {
+    await write(0, -5);
+    await write(1, -2);
+    await write(15, null);
+    expect(await day()).toMatchObject({ avgLatency: -3.5, minLatency: -5, maxLatency: -2, latencyCount: 2 });
+  });
+
+  it("adds new checks without a reading to a bucket rolled up before the upgrade", async () => {
+    // Earlier versions stored 0 for a failed check, and the backfill rolled those rows up.
+    await knex("monitoring_data").insert(
+      [100, 0, 200].map((latency, i) => ({
+        monitor_tag: "alpha",
+        timestamp: START + i * 60,
+        status: latency ? "UP" : "DOWN",
+        latency,
+        type: "REALTIME",
+      })),
+    );
+    await knex.transaction((trx) => rebuildAllBucketsForTag(trx, "alpha"));
+    const before = await day();
+    expect(before).toMatchObject({ avgLatency: 100, minLatency: 0, maxLatency: 200, latencyCount: 3 });
+
+    // The same bucket and a later one get checks after the upgrade: the latency figures do not move.
+    await write(3, null);
+    await write(20, null);
+    expect(await day()).toEqual({ ...before, countOfDown: before.countOfDown + 2 });
+  });
+
+  it("drops an old zero from the bucket when the row is rewritten without a reading", async () => {
+    await write(0, 100);
+    await write(1, 0, "DOWN");
+    expect(await day()).toMatchObject({ avgLatency: 50, minLatency: 0, latencyCount: 2 });
+    await write(1, null);
+    expect(await day()).toMatchObject({ avgLatency: 100, minLatency: 100, maxLatency: 100, latencyCount: 1 });
+  });
+
+  it("verify tells a stored zero from no reading", async () => {
+    await write(0, null);
+    expect(await verifyBucketsForTag(knex, "alpha", START, START)).toEqual([]);
+    await knex("monitoring_data_bucket")
+      .where({ monitor_tag: "alpha", bucket_ts: START })
+      .update({ latency_count: 1, max_latency: 0, min_latency: 0 });
+    const fields = (await verifyBucketsForTag(knex, "alpha", START, START)).map((d) => d.field);
+    expect(fields).toEqual(["latency_count", "max_latency", "min_latency"]);
   });
 });
