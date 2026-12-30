@@ -88,6 +88,10 @@ import {
   UpdateMaintenanceEvent,
   UpdateMaintenanceEventStatus,
   DeleteMaintenanceEvent,
+  GetMaintenanceUpdates,
+  AddMaintenanceUpdate,
+  UpdateMaintenanceUpdate,
+  DeleteMaintenanceUpdate,
   AddMonitorToMaintenance,
   RemoveMonitorFromMaintenance,
   GetMaintenanceMonitors,
@@ -380,6 +384,7 @@ export async function POST({ request, cookies }) {
           { ...templateAlertVars, ...templateSiteVars },
           triggerMetaParsed.url,
           JSON.stringify(triggerMetaParsed.headers),
+          triggerMetaParsed.webhook_response_contains,
         );
       } else if (trigger.trigger_type === "email") {
         const toAddresses = triggerMetaParsed.to
@@ -494,6 +499,16 @@ export async function POST({ request, cookies }) {
       resp = await UpdateMaintenanceEventStatus(data.id, data.status);
     } else if (action == "deleteMaintenanceEvent") {
       await DeleteMaintenanceEvent(data.id);
+      resp = { success: true };
+    } else if (action == "getMaintenanceUpdates") {
+      resp = await GetMaintenanceUpdates(data.maintenance_id);
+    } else if (action == "addMaintenanceUpdate") {
+      resp = await AddMaintenanceUpdate(data.event_id, data.message);
+    } else if (action == "updateMaintenanceUpdate") {
+      await UpdateMaintenanceUpdate(data.event_id, data.id, data.message);
+      resp = { success: true };
+    } else if (action == "deleteMaintenanceUpdate") {
+      await DeleteMaintenanceUpdate(data.event_id, data.id);
       resp = { success: true };
     } else if (action == "addMonitorToMaintenance") {
       await AddMonitorToMaintenance(data.maintenance_id, data.monitor_tag);

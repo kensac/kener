@@ -210,6 +210,8 @@ export interface EmailTemplateJson {
 
 export interface WebhookTemplateJson {
   webhook_body: string; // JSON string
+  /** Text that a 2xx response must contain. Without it, the status alone decides. */
+  webhook_response_contains?: string;
   headers: TriggerHeader[];
   url: string;
 }
@@ -661,6 +663,16 @@ export interface MaintenanceEventRecordInsert {
   status?: "SCHEDULED" | "READY" | "ONGOING" | "COMPLETED" | "CANCELLED";
 }
 
+// ============ maintenance_updates table ============
+export interface MaintenanceUpdateRecord {
+  id: number;
+  event_id: number;
+  message: string; // Markdown
+  posted_at: number;
+  created_at: DbTimestamp;
+  updated_at: DbTimestamp;
+}
+
 // ============ Maintenance Filter ============
 export interface MaintenanceFilter {
   id?: number;
@@ -689,6 +701,7 @@ export interface MaintenanceEventsMonitorList {
   end_date_time: number; // Unix timestamp - when the first occurrence ends
   is_global: YesNoType; // "YES" when the maintenance affects all monitors (no per-monitor rows)
   monitors: MaintenanceMonitorImpact[];
+  updates: MaintenanceUpdateRecord[]; // Newest first
   created_at: DbTimestamp;
   updated_at: DbTimestamp;
 }

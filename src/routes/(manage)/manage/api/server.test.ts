@@ -30,6 +30,7 @@ import { GenerateSessionToken, VerifyPassword } from "$lib/server/controllers/co
 import sendEmail from "$lib/server/notification/email_notification";
 import { seed as seedPermissions } from "../../../../../seeds/permissions";
 import { seed as seedRoles } from "../../../../../seeds/roles";
+import { seed as seedSiteData } from "../../../../../seeds/site_data";
 import { siteDataKeys } from "$lib/server/controllers/siteDataKeys";
 import { GetMonitorsParsed } from "$lib/server/controllers/monitorsController";
 import { SQL_DB_TYPE_RULE } from "$lib/anywhere";
@@ -1026,6 +1027,37 @@ describe("SQL monitors are saved only for PostgreSQL and MySQL", () => {
   });
 });
 
+describe("maintenance updates", () => {
+  it("lets a member, who has only maintenances.read, list updates but not add, edit, or delete them", async () => {
+    const maintenance = await db.createMaintenance({
+      title: "Patch window",
+      start_date_time: 1700000000,
+      rrule: "FREQ=MINUTELY;COUNT=1",
+      duration_seconds: 3600,
+    });
+    const window = { maintenance_id: maintenance.id, start_date_time: 1700000000, end_date_time: 1700003600 };
+    const { id: event_id } = await db.createMaintenanceEvent(window);
+    const { id } = await db.insertMaintenanceUpdate(event_id, "Still working", 1700000060);
+
+    expect(await dashboard("member", "getMaintenanceUpdates", { maintenance_id: maintenance.id })).toMatchObject([
+      { id, event_id, message: "Still working", posted_at: 1700000060 },
+    ]);
+    for (const [action, data] of [
+      ["addMaintenanceUpdate", { event_id, message: "New" }],
+      ["updateMaintenanceUpdate", { event_id, id, message: "Changed" }],
+      ["deleteMaintenanceUpdate", { event_id, id }],
+    ] as const) {
+      expect((await post("member", action, data)).status, action).toBe(403);
+    }
+    expect(await db.getMaintenanceUpdatesByEventIds([event_id])).toMatchObject([{ id, message: "Still working" }]);
+
+    await dashboard("editor", "updateMaintenanceUpdate", { event_id, id, message: "Changed" });
+    expect(await db.getMaintenanceUpdate(event_id, id)).toMatchObject({ message: "Changed" });
+    await dashboard("editor", "deleteMaintenanceUpdate", { event_id, id });
+    expect(await db.getMaintenanceUpdatesByEventIds([event_id])).toEqual([]);
+  });
+});
+
 describe("alert actions check the incident and trigger permissions", () => {
   const FORBIDDEN = { error: "You do not have permission to perform this action" };
   const ROLES = {
@@ -1277,5 +1309,24 @@ describe("testMonitor value display", () => {
 
   it("keeps a null result for a type that runs no check", async () => {
     expect(await test("display-unknown", "UNKNOWN")).toBeNull();
+  });
+});
+
+describe("testTrigger", () => {
+  it("reports a webhook whose answer lacks the expected text", async () => {
+    await seedSiteData(knex);
+    const trigger_meta = JSON.stringify({ ...WEBHOOK_META, webhook_response_contains: '"100"' });
+    await knex("triggers").insert({ name: "sms", trigger_type: "webhook", trigger_status: "ACTIVE", trigger_meta });
+    const { id } = await knex("triggers").where({ name: "sms" }).first("id");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", async () => new Response('"900"'));
+
+    try {
+      const { error } = await dashboard("editor", "testTrigger", { trigger_id: id });
+      expect(error).toContain('does not contain: "100". Response: "900"');
+    } finally {
+      vi.unstubAllGlobals();
+      log.mockRestore();
+    }
   });
 });
