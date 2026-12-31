@@ -376,6 +376,8 @@ const V4_OTHERS = [
   ...["DELETE /monitors/[monitor_tag]", "GET /monitors/[monitor_tag]/data", "PATCH /monitors/[monitor_tag]/data"],
   ...["GET /monitors/[monitor_tag]/data/[timestamp]", "PATCH /monitors/[monitor_tag]/data/[timestamp]"],
   ...["GET /pages", "POST /pages", "GET /pages/[page_path]", "PATCH /pages/[page_path]", "DELETE /pages/[page_path]"],
+  // homelab/perf: returns the monitor tag and alert config ids only.
+  ...["GET /monitors/[monitor_tag]/alert-configs", "PUT /monitors/[monitor_tag]/alert-configs"],
 ];
 /**
  * Every other server file that reads monitors, triggers, or site data, reviewed: each returns derived fields only

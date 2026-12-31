@@ -110,11 +110,41 @@ describe("MonitoringRepository.updateMonitoringData with carryForward", () => {
     await db.schema.createTable("monitors", (table) => {
       table.string("tag").notNullable();
     });
+    // homelab/perf: manual writes rebuild the rollup in the same transaction.
+    await db.schema.createTable("monitoring_data_bucket", (t) => {
+      t.string("monitor_tag", 255).notNullable();
+      t.integer("bucket_ts").notNullable();
+      t.integer("count_of_up").notNullable().defaultTo(0);
+      t.integer("count_of_down").notNullable().defaultTo(0);
+      t.integer("count_of_degraded").notNullable().defaultTo(0);
+      t.integer("count_of_maintenance").notNullable().defaultTo(0);
+      t.double("latency_sum").notNullable().defaultTo(0);
+      t.integer("latency_count").notNullable().defaultTo(0);
+      t.double("max_latency");
+      t.double("min_latency");
+      t.primary(["monitor_tag", "bucket_ts"]);
+    });
     repo = new MonitoringRepository(db);
   });
 
   afterEach(async () => {
     await db.destroy();
+  });
+
+  it("rebuilds the buckets of the rows the carry rewrote, past the written range", async () => {
+    // Bucket 0 holds 60..840, bucket 900 holds 900 onward.
+    await db("monitoring_data").insert([60, 960, 1020].map((ts) => row(ts, "UP", "DEFAULT")));
+
+    await repo.updateMonitoringData(tag, 60, 60, "DOWN", "MANUAL", 0, 0, true);
+
+    const buckets = await db("monitoring_data_bucket")
+      .where("monitor_tag", tag)
+      .orderBy("bucket_ts")
+      .select("bucket_ts", "count_of_up", "count_of_down");
+    expect(buckets).toEqual([
+      { bucket_ts: 0, count_of_up: 0, count_of_down: 1 },
+      { bucket_ts: 900, count_of_up: 0, count_of_down: 2 },
+    ]);
   });
 
   it("rewrites the default fill after a past manual write", async () => {
@@ -137,8 +167,10 @@ describe("MonitoringRepository.updateMonitoringData with carryForward", () => {
       return (await db.raw("select total_changes() as total"))[0].total - total;
     };
 
-    expect(await writtenRows()).toBe(3);
-    expect(await writtenRows()).toBe(1);
+    // homelab/perf: each call also rebuilds the one bucket that holds these rows: an insert the first time,
+    // a delete and an insert after that.
+    expect(await writtenRows()).toBe(3 + 1);
+    expect(await writtenRows()).toBe(1 + 2);
   });
 
   // In production the scheduler and the web server each have a connection to the same SQLite file.
@@ -161,7 +193,8 @@ describe("MonitoringRepository.updateMonitoringData with carryForward", () => {
           .run(tag),
       );
       const spy = vi.spyOn(prototype, "_query").mockImplementation(async function (this: unknown, ...args: unknown[]) {
-        if (/^insert/i.test((args[1] as { sql: string }).sql)) schedulerWrite();
+        // Only the first write to monitoring_data; homelab/perf also inserts into monitoring_data_bucket.
+        if (/^insert into `monitoring_data` /i.test((args[1] as { sql: string }).sql)) schedulerWrite();
         return query.apply(this, args);
       });
       try {

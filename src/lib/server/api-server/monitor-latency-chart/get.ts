@@ -4,7 +4,7 @@ import { CanSeeHiddenMonitors, GetLoggedInSession } from "$lib/server/controller
 import db from "$lib/server/db/db";
 import { GetMinuteStartNowTimestampUTC } from "$lib/server/tool";
 import GC from "$lib/global-constants";
-import { IsReading, ResolveMonitorValueDisplay } from "$lib/clientTools";
+import { ResolveMonitorValueDisplay } from "$lib/clientTools";
 
 /**
  * Time range definitions with aggregation intervals
@@ -58,51 +58,33 @@ export default async function get(req: APIServerRequest): Promise<Response> {
   const now = GetMinuteStartNowTimestampUTC();
   const startTimestamp = now - rangeConfig.minutes * 60;
 
-  // Fetch raw monitoring data
-  const rawData = await db.getMonitoringData(monitor.tag, startTimestamp, now);
-
   const display = ResolveMonitorValueDisplay(monitor.monitor_settings_json);
+  const isTime = display?.unit === undefined;
 
-  // Aggregate data by intervals
+  const intervalSeconds = rangeConfig.avgInterval * 60;
+  // Aggregated in the database: one row per interval with readings, instead of every raw row.
+  // isTime picks the same rows as IsReading: a time counts above 0 only, a value with a unit always counts.
+  const byInterval = new Map(
+    (await db.getLatencyByInterval(monitor.tag, startTimestamp, now, intervalSeconds, isTime)).map((r) => [r.idx, r]),
+  );
+
   const aggregatedData: {
     timestamp: number;
     avgLatency: number | null;
     minLatency: number | null;
     maxLatency: number | null;
   }[] = [];
-  const intervalSeconds = rangeConfig.avgInterval * 60;
 
-  // Create time buckets
-  let bucketStart = startTimestamp;
-  while (bucketStart < now) {
-    const bucketEnd = bucketStart + intervalSeconds;
-
-    // Find all data points in this bucket
-    const bucketData = rawData.filter((d) => d.timestamp >= bucketStart && d.timestamp < bucketEnd);
-
-    // Calculate aggregates for latency
-    const validLatencies = bucketData.map((d) => d.latency).filter((latency) => IsReading(latency, display));
-
-    let avgLatency: number | null = null;
-    let minLatency: number | null = null;
-    let maxLatency: number | null = null;
-
-    if (validLatencies.length > 0) {
-      const mean = validLatencies.reduce((sum, l) => sum + l, 0) / validLatencies.length;
-      // A time is in whole milliseconds. A value with a unit keeps its fraction.
-      avgLatency = display?.unit === undefined ? Math.round(mean) : mean;
-      minLatency = Math.min(...validLatencies);
-      maxLatency = Math.max(...validLatencies);
-    }
-
+  for (let idx = 0, bucketStart = startTimestamp; bucketStart < now; idx++, bucketStart += intervalSeconds) {
+    const row = byInterval.get(idx);
+    // A time is in whole milliseconds. A value with a unit keeps its fraction.
+    const avgLatency = row ? (isTime ? Math.round(row.avgLatency) : row.avgLatency) : null;
     aggregatedData.push({
       timestamp: bucketStart + Math.floor(intervalSeconds / 2), // Use middle of bucket as timestamp
       avgLatency,
-      minLatency,
-      maxLatency,
+      minLatency: row ? row.minLatency : null,
+      maxLatency: row ? row.maxLatency : null,
     });
-
-    bucketStart = bucketEnd;
   }
 
   return json({
