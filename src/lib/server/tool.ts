@@ -185,6 +185,11 @@ function ReplaceAllOccurrences(originalString: string, searchString: string, rep
 const SECRET_ENV_PREFIX = "KENER_VAR_";
 const warnedSecretNames = new Set<string>();
 
+/** The one environment variable that `$NAME` reads. */
+function SecretEnvName(name: string): string {
+  return name.startsWith(SECRET_ENV_PREFIX) ? name : SECRET_ENV_PREFIX + name;
+}
+
 /**
  * Resolves each `$NAME` in `str` from the environment variable `KENER_VAR_NAME`, or from `NAME` when it already starts
  * with `KENER_VAR_`. No other variable is read, so a stored value cannot pull out `KENER_SECRET_KEY` or any host secret.
@@ -192,7 +197,7 @@ const warnedSecretNames = new Set<string>();
 function GetRequiredSecrets(str: string): Array<{ find: string; replace: string | undefined }> {
   const names = new Set(GetWordsStartingWithDollar(str).map((word) => word.slice(1)));
   return [...names].flatMap((name) => {
-    const envName = name.startsWith(SECRET_ENV_PREFIX) ? name : SECRET_ENV_PREFIX + name;
+    const envName = SecretEnvName(name);
     const value = process.env[envName];
     if (value !== undefined) return [{ find: `$${name}`, replace: value }];
     if (process.env[name] !== undefined && name !== envName && !warnedSecretNames.has(name)) {
@@ -221,8 +226,9 @@ function ApplySecretsToHeaders(
   if (!Array.isArray(headers)) return out;
   for (const header of headers) {
     if (!header || !header.key) continue;
-    let key = header.key;
-    let value = header.value ?? "";
+    // A stored header can hold a number, which has no `replace`
+    let key = String(header.key);
+    let value = String(header.value ?? "");
     for (const secret of secrets) {
       if (secret.replace === undefined) continue;
       key = ReplaceAllOccurrences(key, secret.find, secret.replace);
@@ -614,6 +620,7 @@ export {
   IsValidNameServer,
   ReplaceAllOccurrences,
   GetRequiredSecrets,
+  SecretEnvName,
   ValidateMonitorAlerts,
   GenerateRandomColor,
   BeginningOfMinute,
